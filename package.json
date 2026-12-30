@@ -1,0 +1,26 @@
+{
+  "name": "strike-11",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && node cache.mjs",
+    "test": "tsx --test test.ts",
+    "preview": "vite preview --host 0.0.0.0 --port 3000 --strictPort",
+    "test:channel": "node --import tsx channel-test.mjs"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^8.56.2",
+    "@fontsource/manrope": "^6.0.0",
+    "@fontsource/oswald": "^6.0.1",
+    "peerjs": "^1.5.5"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.1",
+    "prettier": "^3.10.3",
+    "tsx": "^4.23.18",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8",
+    "werift": "^0.29.4"
+  }
+}
