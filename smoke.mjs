@@ -13,6 +13,8 @@ try {
   const ctx = await browser.newContext({
     viewport: { width: 900, height: 450 },
     hasTouch: true,
+    userAgent:
+      "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36",
     isMobile: true,
     ignoreHTTPSErrors: false,
   });
@@ -30,6 +32,7 @@ try {
   await page.click("#play");
   await page.click("#go");
   await page.waitForSelector("#score:not(:empty)", { timeout: 60000 });
+  assert.equal(await page.getAttribute("#world", "data-backend"), "webgl");
   await page.waitForTimeout(2000);
   await page.screenshot({ path: "/tmp/match.jpg" });
   await page.tap('[data-id="0"]');
@@ -43,6 +46,7 @@ try {
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.click("#train");
   await page.waitForSelector("#score:not(:empty)");
+  assert.equal(await page.getAttribute("#world", "data-backend"), "webgl");
   console.log("offline", await page.locator("#score").innerText());
 } finally {
   await browser.close();

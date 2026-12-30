@@ -530,3 +530,12 @@ input[type="checkbox"] {
     bottom: 27%;
   }
 }
+#map.side-map {
+  left: auto;
+  right: 3%;
+  top: 17%;
+  bottom: auto;
+  transform: none;
+  width: min(19vw, 27vh);
+  pointer-events: none;
+}

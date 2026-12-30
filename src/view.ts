@@ -1,3 +1,7 @@
+import { turf } from "./turf";
+import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
+import { ShadowGenerator } from "@babylonjs/core/Lights/Shadows/shadowGenerator";
+import "@babylonjs/core/Lights/Shadows/shadowGeneratorSceneComponent";
 import { Engine } from "@babylonjs/core/Engines/engine";
 import { WebGPUEngine } from "@babylonjs/core/Engines/webgpuEngine";
 import { Scene } from "@babylonjs/core/scene";
@@ -21,17 +25,26 @@ import { teams } from "./teams";
 import { clamp } from "./physics";
 import type { Match } from "./game";
 
-export async function engine(canvas: HTMLCanvasElement) {
-  if (await WebGPUEngine.IsSupportedAsync) {
-    try {
-      const e = new WebGPUEngine(canvas, { antialias: true });
-      await e.initAsync();
-      return e;
-    } catch (e) {
-      console.warn(e);
-    }
+export async function engine(
+  canvas: HTMLCanvasElement,
+  gpu: boolean,
+  aa: boolean,
+) {
+  if (!gpu)
+    return new Engine(canvas, aa, {
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: "high-performance",
+    });
+  if (!(await WebGPUEngine.IsSupportedAsync)) throw Error("WebGPU unavailable");
+  const e = new WebGPUEngine(canvas, { antialias: aa });
+  try {
+    await e.initAsync();
+    return e;
+  } catch (error) {
+    e.dispose();
+    throw error;
   }
-  return new Engine(canvas, true, { stencil: true });
 }
 export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   const scene = new Scene(e),
@@ -99,25 +112,50 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     a.material = typeof col === "string" ? mat(col) : col;
     return a;
   }
-  const field = texture(2048, 1536, (g) => {
-    const img = g.createImageData(2048, 1536);
-    for (let y = 0; y < 1536; y++)
-      for (let x = 0; x < 2048; x++) {
-        const i = 4 * (2048 * y + x),
-          s = ~~((x - 64) / 120) % 2 ? 1 : 0,
+  const fieldScale = c.quality === 0 ? 0.5 : 1;
+  const field = texture(2048 * fieldScale, 1536 * fieldScale, (g) => {
+    const width = 2048 * fieldScale,
+      height = 1536 * fieldScale;
+    const grain = Float32Array.from(
+      { length: width },
+      (_, i) =>
+        Math.sin(i * 0.62) * 2 + Math.cos(i * 0.047) * 2.1 + Math.random() * 3,
+    );
+    const rows = Float32Array.from(
+      { length: height },
+      (_, i) => Math.sin(i * 0.87) * 2.1 + Math.cos(i * 0.057) * 1.5,
+    );
+    const img = g.createImageData(width, height);
+    for (let y = 0; y < height; y++)
+      for (let x = 0; x < width; x++) {
+        const i = 4 * (width * y + x),
+          s = ~~((x / fieldScale - 64) / 120) % 2 ? 1 : 0,
           r =
-            Math.random() * 24 -
-            12 +
-            s * 13 +
-            Math.sin(x * 0.62) * 2 +
-            Math.sin(y * 0.8) * 3 +
-            Math.cos(x * 0.07 + y * 0.03) * 2;
+            Math.random() * 27 -
+            15 +
+            s * 12 +
+            grain[x] +
+            rows[y] +
+            (Math.floor(y / 96) % 2) * 3;
         img.data[i] = (snow ? 165 : 46) + r;
         img.data[i + 1] = (snow ? 190 : 126) + r;
         img.data[i + 2] = (snow ? 170 : 61) + r;
         img.data[i + 3] = 255;
       }
     g.putImageData(img, 0, 0);
+    g.scale(fieldScale, fieldScale);
+    // Worn goalmouths and centre spot.
+    for (const x of [80, 1024, 1968]) {
+      g.save();
+      g.translate(x, 768);
+      g.scale(x === 1024 ? 1 : 0.76, 1.45);
+      const grad = g.createRadialGradient(0, 0, 0, 0, 0, 95);
+      grad.addColorStop(0, "#a88c4e6b");
+      grad.addColorStop(1, "#a9945200");
+      g.fillStyle = grad;
+      g.fillRect(-100, -100, 200, 200);
+      g.restore();
+    }
     g.translate(1024, 768);
     g.scale(1920 / 105, 1280 / 68);
     g.strokeStyle = "#f5fff0";
@@ -145,6 +183,18 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   field.specularColor = new C(0.13, 0.16, 0.15).scale(m.wet);
   const ground = B.CreateGround("grass", { width: 112, height: 81.6 }, scene);
   ground.material = field;
+  const shadows = c.quality === 2 ? new ShadowGenerator(1024, sun) : null;
+  if (shadows) {
+    ground.receiveShadows = true;
+    sun.shadowMinZ = 1;
+    sun.shadowMaxZ = 100;
+    sun.shadowFrustumSize = 46;
+    shadows.usePercentageCloserFiltering = true;
+    shadows.filteringQuality = ShadowGenerator.QUALITY_LOW;
+    shadows.bias = 0.0004;
+    shadows.normalBias = 0.021;
+    shadows.setDarkness(0.32);
+  }
   const white = "#f9fafc",
     dark = "#121c30",
     lime = "#c0ff36";
@@ -195,6 +245,34 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     box(67 * s, 12.9, 0, 14, 0.46, 90, dark);
     box(0, 12.6, 44 * s, 124, 0.22, 0.2, white);
   }
+  // Batch each material within a stand. Moving goal nets and flags stay independent.
+  const stands = new Map<string, Mesh[]>();
+  for (const a of scene.meshes) {
+    if (
+      !(a instanceof Mesh) ||
+      a.name !== "box" ||
+      flags.includes(a) ||
+      nets.includes(a) ||
+      !a.material
+    )
+      continue;
+    const group =
+      a.position.z > 36
+        ? "north"
+        : a.position.z < -36
+          ? "south"
+          : a.position.x > 0
+            ? "east"
+            : "west";
+    const key = group + a.material.uniqueId;
+    if (!stands.has(key)) stands.set(key, []);
+    stands.get(key)!.push(a);
+  }
+  for (const parts of stands.values()) {
+    const fixed = parts.length > 1 ? Mesh.MergeMeshes(parts, true) : parts[0];
+    fixed?.freezeWorldMatrix();
+  }
+  ground.freezeWorldMatrix();
   function batch(mesh: Mesh, positions: number[][]) {
     const matrices = new Float32Array(positions.length * 16);
     positions.forEach(([x, y, z, w, h, d], i) =>
@@ -253,26 +331,7 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     }
     batch(a, positions);
   }
-  let grass: Mesh | undefined;
-  if (c.quality === 2) {
-    grass = B.CreateCylinder(
-      "blades",
-      { diameterTop: 0, diameterBottom: 1, height: 1, tessellation: 3 },
-      scene,
-    );
-    grass.material = mat("#639649");
-    batch(
-      grass,
-      Array.from({ length: 32000 }, () => [
-        Math.random() * 28 - 14,
-        0.018,
-        Math.random() * 18 - 9,
-        0.02,
-        0.035 + Math.random() * 0.06,
-        0.015,
-      ]),
-    );
-  }
+  const animateTurf = turf(scene, m);
   const shadowMat = texture(64, 64, (g) => {
     const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
     grad.addColorStop(0, "#071725aa");
@@ -301,6 +360,7 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
         scene,
       );
       src.material = mat(col);
+      shadows?.addShadowCaster(src);
       src.isVisible = false;
       sources.set(col, src);
     }
@@ -316,6 +376,50 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     a.parent = parent;
     return a;
   }
+  // Cross sections traced from hem through ribs, shoulders and neckline.
+  const jerseys = new Map<string, Mesh>();
+  function jersey(body: TransformNode, color: string) {
+    let source = jerseys.get(color);
+    if (!source) {
+      source = new Mesh("jersey", scene);
+      const data = new VertexData(),
+        positions: number[] = [],
+        indices: number[] = [],
+        normals: number[] = [];
+      const rings = [
+        [0.015, 0.202, 0.139],
+        [0.086, 0.214, 0.155],
+        [0.17, 0.191, 0.134],
+        [0.32, 0.214, 0.151],
+        [0.46, 0.245, 0.161],
+        [0.55, 0.254, 0.139],
+        [0.61, 0.178, 0.108],
+        [0.64, 0.09, 0.085],
+      ];
+      rings.forEach(([y, rx, rz], r) => {
+        for (let i = 0; i < 16; i++) {
+          const a = (i * Math.PI) / 8;
+          positions.push(Math.cos(a) * rx, y, Math.sin(a) * rz);
+          if (r) {
+            const k = (r - 1) * 16 + i,
+              j = (r - 1) * 16 + ((i + 1) % 16);
+            indices.push(k, j, k + 16, j, j + 16, k + 16);
+          }
+        }
+      });
+      VertexData.ComputeNormals(positions, indices, normals);
+      data.positions = positions;
+      data.indices = indices;
+      data.normals = normals;
+      data.applyToMesh(source);
+      source.material = mat(color);
+      source.isVisible = false;
+      shadows?.addShadowCaster(source);
+      jerseys.set(color, source);
+    }
+    const a = source.createInstance("kit");
+    a.parent = body;
+  }
   const numbers: DynamicTexture[] = [];
   function human(i: number) {
     const p = m.players[i],
@@ -330,20 +434,36 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     shade.material = shadowMat;
     shade.parent = root;
     shade.position.set(0.17, 0.016, -0.13);
-    part(body, shirt, 0, 0.36, 0, 0.47, 0.69, 0.32);
-    part(body, shirt, 0, 0.17, 0, 0.41, 0.45, 0.29);
-    part(body, shorts, 0, 0.01, 0, 0.42, 0.26, 0.31);
-    part(body, skin, 0, 0.68, 0, 0.17, 0.26, 0.16);
-    part(body, skin, 0, 0.84, 0.025, 0.252, 0.322, 0.268);
-    part(body, hair, 0, 0.935, -0.006, 0.276, 0.172 + (i % 3) * 0.029, 0.28);
-    if (c.quality)
+    const stature = 0.968 + ((i * 7) % 10) * 0.008;
+    root.scaling.set(0.94 + ((i * 11) % 9) * 0.015, stature, 1);
+    jersey(body, shirt);
+    part(body, shorts, 0, 0.02, 0, 0.435, 0.24, 0.32);
+    part(body, skin, 0, 0.664, 0, 0.158, 0.218, 0.15);
+    part(body, shorts, 0, 0.631, 0, 0.235, 0.046, 0.21);
+    const head = joint(body, 0, 0.815, 0.026);
+    part(head, skin, 0, 0, 0, 0.238, 0.295, 0.255);
+    part(head, skin, 0, -0.064, 0.034, 0.19, 0.162, 0.196);
+    part(head, hair, 0, 0.084, -0.012, 0.251, 0.143 + (i % 3) * 0.024, 0.267);
+    part(head, hair, 0, 0.009, -0.074, 0.228, 0.2, 0.145);
+    const detail = joint(head, 0, 0, 0);
+    const eyes = joint(detail, 0, 0.008, 0);
+    if (c.quality) {
+      part(detail, skin, 0, -0.014, 0.127, 0.036, 0.053, 0.045);
+      part(detail, "#633132", 0, -0.067, 0.122, 0.067, 0.01, 0.009);
       for (const s of [-1, 1]) {
-        part(body, hair, s * 0.054, 0.86, 0.147, 0.027, 0.019, 0.014);
-        part(body, skin, 0.13 * s, 0.83, 0, 0.034, 0.07, 0.04);
+        part(eyes, "#231913", s * 0.047, 0, 0.117, 0.026, 0.015, 0.012);
+        part(detail, hair, s * 0.046, 0.034, 0.116, 0.057, 0.012, 0.012);
+        part(detail, skin, s * 0.119, -0.012, -0.007, 0.031, 0.06, 0.04);
+        if (i % 3 === 0)
+          part(detail, hair, 0.052 * s, 0.158, -0.01, 0.126, 0.079, 0.19);
+        part(body, shorts, s * 0.131, 0.575, 0, 0.224, 0.035, 0.17);
       }
+      part(body, shorts, 0.1, 0.471, 0.147, 0.061, 0.077, 0.014);
+      part(body, white, -0.107, 0.462, 0.146, 0.064, 0.025, 0.014);
+    }
     if (p) {
       const number = texture(64, 64, (g) => {
-        g.fillStyle = p.j ? "white" : "black";
+        g.fillStyle = p.j && shirt !== "#f3f6ff" ? "white" : "#0d2136";
         g.textAlign = "center";
         g.font = "bold 52px sans-serif";
         g.fillText(String(p.card.id + 1), 32, 52);
@@ -354,7 +474,7 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       const a = B.CreatePlane("number", { size: 0.28 }, scene);
       a.material = number;
       a.parent = body;
-      a.position.set(0, 0.39, -0.157);
+      a.position.set(0, 0.39, -0.164);
     }
     const limbs = [-1, 1].map((s) => {
       const leg = joint(body, s * 0.115, 0, 0),
@@ -364,45 +484,100 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       part(shin, skin, 0, -0.07, 0, 0.14, 0.25, 0.15);
       part(shin, shirt, 0, -0.231, 0, 0.131, 0.366, 0.14);
       part(shin, i % 2 ? lime : dark, 0, -0.427, 0.064, 0.153, 0.137, 0.318);
+      const footColor = i % 2 ? lime : dark;
+      part(shin, shorts, 0, -0.132, 0, 0.135, 0.041, 0.143);
+      part(shin, footColor, 0, -0.414, 0.106, 0.153, 0.115, 0.247);
+      if (c.quality) {
+        part(shin, white, 0, -0.478, 0.068, 0.153, 0.034, 0.289);
+        part(shin, white, 0, -0.384, 0.117, 0.098, 0.025, 0.08);
+      }
       const arm = joint(body, s * 0.229, 0.548, 0),
         fore = joint(arm, 0, -0.28, 0);
       part(arm, shirt, 0, -0.059, 0, 0.18, 0.28, 0.216);
       part(arm, skin, 0, -0.214, 0, 0.116, 0.25, 0.13);
       part(fore, skin, 0, -0.152, 0, 0.109, 0.39, 0.112);
+      part(arm, shorts, 0, -0.157, 0, 0.153, 0.036, 0.166);
+      part(fore, skin, 0, -0.348, 0.012, 0.097, 0.151, 0.103);
       fore.rotation.x = -0.65;
-      return { leg, shin, arm, s };
+      return { leg, shin, arm, fore, s };
     });
-    let stride = 0;
+    let stride = i * 0.53,
+      run = 0,
+      lastYaw = 0,
+      lean = 0;
     return (x: number, z: number, yaw: number, time: number, dt: number) => {
-      root.setEnabled(!p?.out);
+      if (p?.out) {
+        root.setEnabled(false);
+        return;
+      }
+      const distance = V.DistanceSquared(camera.position, root.position);
+      detail.setEnabled(distance < 160);
+      if (distance > 2800 && i % 2 !== Math.floor(time * 30) % 2 && dt < 0.05)
+        return;
       root.position.set(x, 0, z);
       root.rotation.y = yaw;
       const speed = p ? Math.hypot(p.u, p.w) : 2;
-      const scale = Math.min(1, speed / 6);
-      stride += dt * speed * 2.04;
+      run += (Math.min(1, speed / 6) - run) * (1 - Math.exp(-dt * 12));
+      const scale = run;
+      stride += dt * speed * (3.75 - 2.04 * scale);
+      const turn = Math.atan2(Math.sin(yaw - lastYaw), Math.cos(yaw - lastYaw));
+      lastYaw = yaw;
+      lean +=
+        (clamp(turn / Math.max(0.01, dt), -4, 4) * scale * 0.052 - lean) *
+        (1 - Math.exp(-dt * 8));
+      const toBall = Math.atan2(m.b.x - x, m.b.z - z) - yaw;
+      const gaze = clamp(
+        Math.atan2(Math.sin(toBall), Math.cos(toBall)),
+        -0.64,
+        0.64,
+      );
+      head.rotation.y += (gaze - head.rotation.y) * (1 - Math.exp(-dt * 5));
+      eyes.scaling.y = (time + i * 0.67) % 3.7 < 0.105 ? 0.08 : 1;
+      head.rotation.x = 0.06 - 0.13 * scale - Math.min(0.38, m.b.y * 0.044);
+      body.rotation.y = Math.sin(stride) * 0.086 * scale;
       const slide = p?.slide > 0,
         goal = m.phase === "goal" && p?.t === m.side;
       body.position.y = slide
         ? 0.31
-        : 0.921 +
-          Math.abs(Math.sin(stride)) * 0.065 * scale +
+        : 0.915 +
+          Math.abs(Math.sin(stride)) * 0.052 * scale +
           (p?.jump > 0 ? 0.44 * Math.sin(p.jump * Math.PI * 2) : 0);
       body.rotation.z =
-        p?.dive > 0 ? Math.sign(p.w) * 1.14 : Math.sin(stride) * 0.045 * scale;
+        p?.dive > 0
+          ? Math.sign(p.w) * 1.14
+          : Math.sin(stride) * 0.038 * scale + lean;
       body.rotation.x = slide
         ? -1
         : 0.18 * scale + 0.016 * Math.sin(time * 3 + i);
-      for (const { leg, shin, arm, s } of limbs) {
-        const step = Math.sin(stride) * scale * s;
+      for (const { leg, shin, arm, fore, s } of limbs) {
+        const phase = stride + (s < 0 ? Math.PI : 0);
+        const step = Math.sin(phase) * scale;
+        const swing = Math.max(0, -Math.cos(phase));
+        const kick = p?.kick > 0 && s === (p.card.foot === "Л" ? -1 : 1);
+        // Keep the supporting ankle on the grass using a two-link knee solve.
+        const reach = 0.45 * step;
+        const height = clamp(
+          body.position.y - 0.076 - 0.24 * scale * swing * swing,
+          0.5,
+          0.845,
+        );
+        const knee = Math.acos(
+          clamp(
+            (reach * reach + height * height - 0.418 ** 2 - 0.427 ** 2) /
+              (2 * 0.418 * 0.427),
+          ),
+        );
         leg.rotation.x = slide
-          ? -1.48
-          : !p || p.kick <= 0 || s === -1
-            ? step * 0.75 - 0.16 * scale
-            : Math.sin(p.kick * 13) * 0.97;
-        shin.rotation.x =
-          0.06 + Math.max(0, -s * Math.cos(stride)) * 1.08 * scale;
-        arm.rotation.z = s * (goal || p?.dive > 0 ? 2.18 : 0.18 + 0.09 * scale);
-        arm.rotation.x = -step * 0.84 - 0.12;
+          ? -1.5
+          : kick
+            ? -Math.sin((Math.PI * p.kick) / 0.42) * 1.31
+            : Math.atan2(reach, height) - knee * 0.5 - body.rotation.x;
+        shin.rotation.x = slide ? 0.1 : kick ? 0.48 : knee;
+        arm.rotation.z =
+          s *
+          (goal || p?.dive > 0 ? 2.18 : 0.16 + 0.113 * scale + Math.abs(lean));
+        arm.rotation.x = -step * 0.92 + 0.12 * scale;
+        fore.rotation.x = -0.22 - scale * 0.98;
       }
     };
   }
@@ -502,26 +677,30 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
                 ? (0.27 * Math.sin(time * 24) * m.delay) / 3
                 : 0))),
       );
-      if (grass) grass.position.set(Math.floor(x), 0, Math.floor(z));
+      animateTurf(time, dt, x, z);
+      if (shadows) sun.position.set(x - 18, 40, z + 16);
       ball.position.set(b.x, b.y, b.z);
-      ball.rotation.x += b.w * dt * 9;
-      ball.rotation.z -= b.u * dt * 9;
+      ball.rotation.x += b.sx * dt;
+      ball.rotation.z += b.sz * dt;
       ball.rotation.y += b.sy * dt;
       shadow.position.set(b.x, 0.021, b.z);
       tracker.position.set(b.x, 0.025, b.z);
       tracker.isVisible = c.cam !== 7;
-      ball.scaling.setAll([7, 8, 4].includes(c.cam) ? 1 : 1.32);
+      const squash = b.y < 0.145 ? Math.min(0.12, Math.abs(b.v) * 0.017) : 0;
+      const size = [7, 8, 4].includes(c.cam) ? 1 : 1.22;
+      ball.scaling.set(size * (1 + squash), size * (1 - squash), size);
+      marker.scaling.setAll(c.cam === 7 ? 0.54 : 1);
       marker.position.set(p.x, 2.38 + 0.06 * Math.sin(time * 5), p.z);
       ring.position.set(p.x, 0.037, p.z);
       const [h, r, behind] = [
-        [13, 18, 0],
+        [11, 16, 0],
         [10, 16, 0],
         [17, 21, 0],
         [23, 24, 0],
         [6, 13, 0],
         [20, 31, 0],
         [42, 6, 0],
-        [4, 8, 1],
+        [4.7, 9.1, 1],
         [6, 13, -1],
       ][c.cam];
       const k = first ? 1 : 1 - Math.exp(-dt * 5),
@@ -531,12 +710,20 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
         0.65,
         z + clamp(b.w * 0.16, -2, 2),
       );
-      if (behind === 1) focus.set(p.x + 3 * d, 1, p.z);
+      if (behind === 1) {
+        const distance = Math.hypot(b.x - p.x, b.z - p.z);
+        const follow = clamp((distance - 3) / 16, 0, 1);
+        focus.set(
+          p.x + 2 * d + (b.x - p.x) * follow,
+          0.88,
+          p.z + (b.z - p.z) * follow,
+        );
+      }
       V.LerpToRef(target, focus, k, target);
       const pos = new V(
         target.x + (behind ? -behind * d * r * zoom : -x * 0.09),
         h * zoom,
-        target.z + (behind ? 0 : -r * zoom),
+        target.z + (behind ? -2.8 * d * zoom : -r * zoom),
       );
       if (behind === -1) pos.set(d * 58, 6, 0);
       V.LerpToRef(

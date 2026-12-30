@@ -5,11 +5,32 @@ const files = readdirSync("dist", { recursive: true })
 writeFileSync(
   "dist/sw.js",
   `
-const version='strike-'+${Date.now()}
-self.oninstall=e=>e.waitUntil(caches.open(version).then(c=>c.addAll(${JSON.stringify(files)})).then(()=>self.skipWaiting()))
-self.onactivate=e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k.startsWith('strike-')&&k!==version).map(k=>caches.delete(k)))).then(()=>self.clients.claim()))
+const prefix='strike-'+self.registration.scope
+const version=prefix+'-${Date.now()}'
+self.oninstall=e=>e.waitUntil((async()=>{
+ const c=await caches.open(version)
+ await c.addAll(${JSON.stringify(files)}.map(path=>new Request(path,{cache:'reload'})))
+ await self.skipWaiting()
+})())
+self.onactivate=e=>e.waitUntil((async()=>{
+ const old=(await caches.keys()).filter(k=>(k.startsWith(prefix)||/^strike-\\d+$/.test(k))&&k!==version)
+ await Promise.all(old.slice(0,-1).map(k=>caches.delete(k)))
+ await self.clients.claim()
+})())
 self.onfetch=e=>{
-if(e.request.method==='GET'&&e.request.url.startsWith(self.registration.scope))
- e.respondWith(caches.open(version).then(async c=>(await c.match(e.request.mode==='navigate'?'./index.html':e.request,{ignoreVary:true}))||fetch(e.request)))
-}`,
+ const r=e.request
+ if(r.method!=='GET'||!r.url.startsWith(self.registration.scope))return
+ e.respondWith((async()=>{
+ const c=await caches.open(version)
+ const key=r.mode==='navigate'?'./index.html':r
+ const hit=await c.match(key,{ignoreVary:true})
+ if(hit)return hit
+ if(r.url.includes('/assets/')){
+ const previous=await caches.match(key,{ignoreVary:true})
+ if(previous)return previous
+ }
+ return fetch(r)
+ })())
+}
+`,
 );

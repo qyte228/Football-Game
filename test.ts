@@ -122,3 +122,24 @@ test("restart only on user input, lob and user shot", () => {
   assert.ok(m.b.v > 7);
   assert.equal(m.stats[0].shots, 1);
 });
+test("swept collision prevents crossing a post within one long step", () => {
+  const b = { ...ball(52, 3.72), y: 1, u: 38 };
+  assert.equal(flight(b, 0, 0, 0.027), "post");
+  assert.ok(b.u < 0 && b.x < 52.33);
+  const centre = { ...ball(0, 0), y: 1, u: 10 };
+  assert.equal(flight(centre, 0, 0, H), "");
+  assert.ok(centre.u > 0);
+});
+test("spin at contact affects rebound, rain reduces the bounce", () => {
+  const front = { ...ball(), v: -8, u: 10, sz: -85 };
+  const back = { ...front, sz: 60 },
+    wet = { ...front };
+  for (const b of [front, back, wet]) flight(b, b === wet ? 1 : 0, 0, H);
+  assert.ok(front.u > back.u);
+  assert.ok(front.v > wet.v && wet.v > 0);
+});
+test("resting ball stays at rest in wind", () => {
+  const b = ball();
+  for (let i = 0; i < 600; i++) flight(b, 0.1, 7, H);
+  assert.ok(Math.hypot(b.x, b.z) < 0.001);
+});

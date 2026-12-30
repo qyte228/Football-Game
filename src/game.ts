@@ -1,13 +1,4 @@
-import {
-  ball,
-  flight,
-  impact,
-  clamp,
-  dist,
-  H,
-  R,
-  type Point,
-} from "./physics.ts";
+import { ball, flight, clamp, dist, H, R, type Point } from "./physics.ts";
 import { card, shape, type Config } from "./teams.ts";
 export const input = () => ({
   x: 0,
@@ -212,7 +203,10 @@ export class Match {
           b.z = Math.sign(b.z) * 3.53;
           b.w *= -0.2;
         }
-        b.y = Math.min(b.y, 2.32);
+        if (b.y > 2.32) {
+          b.y = 2.32;
+          b.v = -Math.abs(b.v) * 0.21;
+        }
       }
       if (this.delay <= 0) {
         if (this.series) this.nextPen();
@@ -631,8 +625,26 @@ export class Match {
           p.z +
           err;
       }
+      const posture = clamp(
+        (Math.sin(p.face) * x + Math.cos(p.face) * z) / Math.max(1, range),
+      );
+      const run = (p.u * x + p.w * z) / Math.max(1, range);
+      const pressure = clamp(
+        (2.8 - dist(this.nearest(1 - t, p), p)) / 2.8,
+        0,
+        1,
+      );
+      const weakSide = (p.card.foot === "Л" ? 1 : -1) * (b.z - p.z) * d < -0.28;
+      const quality =
+        0.91 +
+        0.001 * p.card.shot -
+        0.07 * (1 - p.energy) -
+        0.05 * (1 - posture) -
+        pressure * 0.04 -
+        (weakSide ? (5 - p.card.weak) * 0.022 : 0);
       speed =
-        (18 + power * 14) *
+        (18 + power * 14 + 0.23 * run) *
+        quality *
         (swipe === "right" ? 1.2 : swipe === "down" ? 0.82 : 1);
       lift =
         swipe === "up"
@@ -714,8 +726,22 @@ export class Match {
     b.w = (z / l) * speed;
     b.v = lift;
     b.sy = spin;
-    b.sz = 0;
-    b.sx = 0;
+    const roll =
+      mode === "touch"
+        ? -speed / R
+        : mode === "shoot"
+          ? swipe === "up"
+            ? 27
+            : swipe === "right"
+              ? 0
+              : swipe === "down"
+                ? -17
+                : 8
+          : lift > 2
+            ? 22
+            : (-speed * 0.55) / R;
+    b.sz = (roll * x) / l;
+    b.sx = (-roll * z) / l;
     p.cool = mode === "touch" ? 0.32 - p.card.tech * 0.001 : 0.35;
     p.kick = mode === "touch" ? 0.18 : 0.42;
     if (b.y > 1.2) p.jump = 0.5;

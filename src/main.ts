@@ -6,17 +6,18 @@ import { H, clamp } from "./physics";
 import { bind, read, $ } from "./input";
 import { Link, remote, apply, snapshot } from "./net";
 import { init, sound } from "./audio";
+import { compatible } from "./compat";
 import type { engine, sceneFor } from "./view";
 const ui = $("#ui"),
-  hud = $("#hud"),
-  canvas = $<HTMLCanvasElement>("#world");
+  hud = $("#hud");
+let canvas = $<HTMLCanvasElement>("#world");
 const cfg: Config = { ...defaults, ...JSON.parse(localStorage.strike || "{}") };
 let profile = JSON.parse(
   localStorage.record || '{"games":0,"wins":0,"goals":0}',
 );
 let match: Match,
-  renderer: Awaited<ReturnType<typeof engine>>,
-  view: ReturnType<typeof sceneFor> | undefined;
+  renderer: Awaited<ReturnType<typeof engine>> | undefined,
+  view: ReturnType<typeof sceneFor> | ReturnType<typeof compatible> | undefined;
 let replay = new Replay();
 let link: Link | undefined,
   me = 0,
@@ -52,7 +53,7 @@ function full() {
       .catch(() => {});
 }
 function menu() {
-  view?.scene.dispose();
+  disposeGraphics();
   view = undefined;
   playing = false;
   paused = false;
@@ -671,6 +672,8 @@ window.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => renderer?.resize());
 const map = $<HTMLCanvasElement>("#map").getContext("2d")!;
 function display(m: Match) {
+  map.canvas.classList.toggle("side-map", m.c.cam === 7);
+
   const c = m.c,
     total = Math.floor(m.clock) + [0, 0, 2700, 5400, 6300][m.half];
   $("#score").innerHTML =
@@ -716,12 +719,92 @@ function display(m: Match) {
   map.fillStyle = "white";
   map.fillRect(104 + m.b.x * 2, 66 - m.b.z * 2, 8, 8);
 }
+
+function disposeGraphics() {
+  try {
+    view?.scene.dispose();
+  } catch (e) {
+    console.warn(e);
+  }
+  view = undefined;
+  try {
+    renderer?.dispose();
+  } catch (e) {
+    console.warn(e);
+  }
+  renderer = undefined;
+}
+function freshCanvas() {
+  const next = canvas.cloneNode(false) as HTMLCanvasElement;
+  canvas.replaceWith(next);
+  canvas = next;
+  canvas.removeAttribute("style");
+  return canvas;
+}
+const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
+function timeout<T>(task: Promise<T>, ms: number) {
+  let id = 0;
+  return Promise.race([
+    task,
+    new Promise<never>((_, reject) => {
+      id = window.setTimeout(() => reject(Error("Graphics timeout")), ms);
+    }),
+  ]).finally(() => clearTimeout(id));
+}
+async function graphics(scaling: number) {
+  const query = new URLSearchParams(location.search);
+  if (!query.has("lite")) {
+    try {
+      const v = await timeout(import("./view"), 15000);
+      const gpu =
+        !!navigator.gpu &&
+        (!mobile || query.has("webgpu")) &&
+        !query.has("webgl");
+      for (const useGPU of gpu ? [true, false] : [false]) {
+        try {
+          const target = freshCanvas();
+          const pending = v.engine(target, useGPU, match.c.quality > 0);
+          pending.then(
+            (e) => {
+              if (canvas !== target) e.dispose();
+            },
+            () => {},
+          );
+          renderer = await timeout(pending, 8000);
+          renderer.setHardwareScalingLevel(scaling);
+          renderer.resize();
+          const stage = v.sceneFor(renderer, match, me);
+          stage.render(0);
+          target.dataset.backend = useGPU ? "webgpu" : "webgl";
+          return stage;
+        } catch (e) {
+          console.warn("Graphics fallback", e);
+          disposeGraphics();
+        }
+      }
+    } catch (e) {
+      console.warn("Engine load", e);
+    }
+  }
+  return lite();
+}
+function lite() {
+  disposeGraphics();
+  const stage = compatible(freshCanvas(), match, me);
+  canvas.dataset.backend = "canvas";
+  stage.render(0);
+  return stage;
+}
 async function start(training: boolean, c = cfg) {
   playing = true;
   me = link && !link.host ? 1 : 0;
   paused = true;
   recorded = false;
-  init(c.volume);
+  try {
+    init(c.volume);
+  } catch (e) {
+    console.warn(e);
+  }
   if (navigator.maxTouchPoints && !document.fullscreenElement) full();
   ui.innerHTML = '<div class="panel"><h2>Выход на поле…</h2></div>';
   replay = new Replay();
@@ -729,12 +812,32 @@ async function start(training: boolean, c = cfg) {
   match.sound = sound;
   if (link) match.humans[1] = true;
   try {
-    const v = await import("./view");
-    renderer ??= await v.engine(canvas);
-    let scaling = Math.max(c.quality === 0 ? 1.4 : 1, innerWidth / 1600);
-    renderer.setHardwareScalingLevel(scaling);
-    renderer.resize();
-    const current = (view = v.sceneFor(renderer, match, me));
+    const minScale = Math.max(
+      c.quality === 0 ? 1.25 : mobile && c.quality === 2 ? 0.72 : 1,
+      innerWidth / 1600,
+    );
+    let scaling = minScale;
+    let current = (view = await graphics(scaling));
+    let lost = false;
+    canvas.addEventListener(
+      "webglcontextlost",
+      (event) => {
+        event.preventDefault();
+        lost = true;
+      },
+      { once: true },
+    );
+    const render = (dt: number) => {
+      try {
+        if (lost) throw Error("Context lost");
+        current.render(dt);
+      } catch (e) {
+        if (!renderer) throw e;
+        console.warn("Switching to Canvas", e);
+        lost = false;
+        current = view = lite();
+      }
+    };
     resume();
     let last = performance.now(),
       acc = 0,
@@ -758,7 +861,7 @@ async function start(training: boolean, c = cfg) {
       }
       if (replay.running) {
         $("#notice").textContent = "Повтор  •  Нажмите, чтобы пропустить";
-        replay.draw(match, dt, current.render);
+        replay.draw(match, dt, render);
         return;
       }
       read(match, me);
@@ -776,15 +879,21 @@ async function start(training: boolean, c = cfg) {
         net = now;
         display(match);
       }
-      current.render(dt);
+      render(dt);
       frames++;
       if (now - sample > 2500) {
         const fps = (frames * 1000) / (now - sample);
         $("#fps").textContent = c.show
-          ? Math.round(fps) + " FPS · " + renderer.name
+          ? Math.round(fps) + " FPS · " + (renderer?.name || "Canvas")
           : "";
-        if (fps < Math.min(40, c.fps * 0.78) && scaling < 1.45) {
-          scaling += 0.15;
+        const next =
+          fps < Math.min(40, c.fps * 0.78)
+            ? Math.min(Math.max(1.45, minScale), scaling + 0.12)
+            : fps > c.fps * 0.94
+              ? Math.max(minScale, scaling - 0.06)
+              : scaling;
+        if (renderer && next !== scaling) {
+          scaling = next;
           renderer.setHardwareScalingLevel(scaling);
           renderer.resize();
         }
@@ -800,10 +909,18 @@ async function start(training: boolean, c = cfg) {
   } catch (err) {
     console.error(err);
     stop();
-    panel("Не удалось запустить 3D", "Проверьте поддержку WebGL 2 в браузере.");
+    disposeGraphics();
+    panel(
+      "Ошибка запуска",
+      '<p id="cause"></p>' + btn("retry", "Повторить", "primary"),
+    );
+    $("#cause").textContent = String(err);
+    on("#retry", () => start(training, c));
   }
 }
 menu();
 if (/^#[0-9a-f]{8}$/.test(location.hash)) friends();
 if (import.meta.env.PROD && "serviceWorker" in navigator)
-  navigator.serviceWorker.register("./sw.js");
+  navigator.serviceWorker
+    .register("./sw.js", { updateViaCache: "none" })
+    .catch(console.warn);
