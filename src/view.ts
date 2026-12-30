@@ -1,9 +1,21 @@
+import glslangJS from "@babylonjs/core/assets/glslang/glslang.js?url";
+import glslangWASM from "@babylonjs/core/assets/glslang/glslang.wasm?url";
+import tintJS from "@babylonjs/core/assets/twgsl/twgsl.js?url";
+import tintWASM from "@babylonjs/core/assets/twgsl/twgsl.wasm?url";
+import { EngineInstrumentation } from "@babylonjs/core/Instrumentation/engineInstrumentation";
+import "@babylonjs/core/Engines/Extensions/engine.query";
+import { PBRMaterial } from "@babylonjs/core/Materials/PBR/pbrMaterial";
+import { Texture } from "@babylonjs/core/Materials/Textures/texture";
+import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
+import { athletes, spectator } from "./players";
 import { turf } from "./turf";
-import { VertexData } from "@babylonjs/core/Meshes/mesh.vertexData";
+
 import { ShadowGenerator } from "@babylonjs/core/Lights/Shadows/shadowGenerator";
 import "@babylonjs/core/Lights/Shadows/shadowGeneratorSceneComponent";
 import { Engine } from "@babylonjs/core/Engines/engine";
 import { WebGPUEngine } from "@babylonjs/core/Engines/webgpuEngine";
+import "@babylonjs/core/Engines/WebGPU/Extensions/engine.dynamicTexture";
+import "@babylonjs/core/Engines/WebGPU/Extensions/engine.debugging";
 import { Scene } from "@babylonjs/core/scene";
 import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
@@ -16,7 +28,7 @@ import {
 import { Color3 as C, Color4 } from "@babylonjs/core/Maths/math.color";
 import { MeshBuilder as B } from "@babylonjs/core/Meshes/meshBuilder";
 import { Mesh } from "@babylonjs/core/Meshes/mesh";
-import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
+
 import { StandardMaterial } from "@babylonjs/core/Materials/standardMaterial";
 import { DynamicTexture } from "@babylonjs/core/Materials/Textures/dynamicTexture";
 import "@babylonjs/core/Meshes/thinInstanceMesh";
@@ -33,13 +45,32 @@ export async function engine(
   if (!gpu)
     return new Engine(canvas, aa, {
       stencil: false,
+      doNotHandleContextLost: true,
       preserveDrawingBuffer: false,
       powerPreference: "high-performance",
     });
   if (!(await WebGPUEngine.IsSupportedAsync)) throw Error("WebGPU unavailable");
-  const e = new WebGPUEngine(canvas, { antialias: aa });
+  const e = new WebGPUEngine(canvas, {
+    antialias: aa,
+    doNotHandleContextLost: true,
+  });
   try {
-    await e.initAsync();
+    await e.initAsync(
+      { jsPath: glslangJS, wasmPath: glslangWASM },
+      { jsPath: tintJS, wasmPath: tintWASM },
+    );
+    const fail = (reason: string) => {
+      if (!e.isDisposed && canvas.isConnected) canvas.dataset.gpuError = reason;
+    };
+    void e._device.lost.then((info) =>
+      fail(info.message || info.reason || "WebGPU device lost"),
+    );
+    e._device.addEventListener("uncapturederror", (event) =>
+      fail(
+        (event as Event & { error?: Error }).error?.message ||
+          "GPU pipeline error",
+      ),
+    );
     return e;
   } catch (error) {
     e.dispose();
@@ -47,11 +78,40 @@ export async function engine(
   }
 }
 export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
+  let inFlight = 0,
+    probeFrames = 0;
+  // Some WebGPU drivers submit work successfully but present a transparent swap chain.
+  // Check only during startup. A dark stadium still has an opaque sky and ground.
+  function checkPresentation() {
+    if (++probeFrames !== 4 && probeFrames !== 8) return;
+    const surface = e.getRenderingCanvas();
+    if (!surface) return;
+    const probe = document.createElement("canvas");
+    probe.width = probe.height = 4;
+    const ctx = probe.getContext("2d");
+    if (!ctx) return;
+    try {
+      ctx.drawImage(surface, 0, 0, 4, 4);
+      if (ctx.getImageData(0, 0, 4, 4).data.some((v) => v > 0)) probeFrames = 9;
+      else if (probeFrames === 8)
+        surface.dataset.gpuError = "WebGPU presented only transparent frames";
+    } catch {
+      // Readback is optional and can be disabled by a privacy policy.
+      probeFrames = 9;
+    }
+  }
+  const instrumentation = new EngineInstrumentation(e);
   const scene = new Scene(e),
     c = m.c,
     night = c.time === 2,
     evening = c.time === 1,
     snow = c.weather === 4;
+  const profile = c.show || location.search.includes("profile");
+  if (profile) {
+    instrumentation.captureShaderCompilationTime = true;
+    if (e.getCaps().timerQuery) instrumentation.captureGPUFrameTime = true;
+  }
+  scene.onDisposeObservable.addOnce(() => instrumentation.dispose());
   scene.clearColor = night
     ? new Color4(0.03, 0.07, 0.16, 1)
     : evening
@@ -71,7 +131,8 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   sun.intensity = night ? 0.58 : 0.65 - 0.24 * m.wet;
   sun.diffuse = evening ? new C(1, 0.76, 0.52) : new C(0.98, 0.98, 1);
   const camera = new FreeCamera("TV", new V(0, 12, -18), scene);
-  camera.minZ = 0.08;
+  camera.minZ = 0.11;
+  camera.fov = 0.715;
   camera.maxZ = 210;
   const materials = new Map<string, StandardMaterial>();
   function mat(color: string) {
@@ -183,6 +244,49 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   field.specularColor = new C(0.13, 0.16, 0.15).scale(m.wet);
   const ground = B.CreateGround("grass", { width: 112, height: 81.6 }, scene);
   ground.material = field;
+  if (c.quality && !snow) {
+    const pitch = new PBRMaterial("ryegrass", scene);
+    const tile = (name: string) => {
+      const t = new Texture("./art/" + name + ".webp", scene);
+      t.uScale = 24;
+      t.vScale = 17;
+      t.anisotropicFilteringLevel = 4;
+      t.gammaSpace = false;
+      return t;
+    };
+    pitch.albedoTexture = field.diffuseTexture;
+    pitch.metallic = 0;
+    pitch.roughness = 1 - m.wet * 0.53;
+    pitch.metallicTexture = tile("Roughness");
+    pitch.useRoughnessFromMetallicTextureAlpha = false;
+    pitch.useRoughnessFromMetallicTextureGreen = true;
+    pitch.bumpTexture = tile("NormalGL");
+    pitch.bumpTexture.level = 0.39;
+    pitch.ambientTexture = tile("AmbientOcclusion");
+    pitch.ambientTextureStrength = 0.38;
+    pitch.directIntensity = 1.58;
+    pitch.specularIntensity = 0.25 + m.wet * 0.45;
+    const albedo = new Image();
+    albedo.onload = () => {
+      if (scene.isDisposed) return;
+      const skin = field.diffuseTexture as DynamicTexture;
+      const ctx = skin.getContext() as CanvasRenderingContext2D;
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalCompositeOperation = "soft-light";
+      ctx.globalAlpha = 0.55;
+      for (let i = 0; i < 16; i++)
+        for (let j = 0; j < 12; j++)
+          ctx.drawImage(albedo, i * 128, j * 128, 128, 128);
+      ctx.restore();
+      skin.update();
+    };
+    albedo.src = "./art/Color.webp";
+    pitch.onError = () => {
+      ground.material = field;
+    };
+    ground.material = pitch;
+  }
   const shadows = c.quality === 2 ? new ShadowGenerator(1024, sun) : null;
   if (shadows) {
     ground.receiveShadows = true;
@@ -206,21 +310,44 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     g.fillText("⚡ STRIKE  11       / / /      PLAY THE GAME", 35, 49);
   });
   boards.emissiveColor = new C(0.12, 0.13, 0.15);
-  const net = texture(512, 512, (g) => {
-    g.fillStyle = "#ffffffae";
-    for (let i = 0; i < 512; i += 16) {
-      g.fillRect(i, 0, 1.5, 512);
-      g.fillRect(0, i, 512, 1.5);
-    }
+  const flags: Mesh[] = [],
+    frames: Mesh[] = [];
+  const lattice = m.net;
+  const wires = [-1, 1].map((s) => {
+    const pos = new Float32Array(lattice.rest);
+    const lines: V[][] = [];
+    for (let i = 0; i < lattice.edges.length; i += 3)
+      lines.push([
+        V.FromArray(pos, lattice.edges[i]),
+        V.FromArray(pos, lattice.edges[i + 1]),
+      ]);
+    const wire = B.CreateLineSystem("braid", { lines, updatable: true }, scene);
+    wire.scaling.x = s;
+    wire.color = new C(0.97, 0.985, 1);
+    wire.alpha = 0.78;
+    const coords = wire.getVerticesData(VertexBuffer.PositionKind)!;
+    let active = false;
+    return (time: number) => {
+      const distance = Math.hypot(
+        camera.position.x - s * 53,
+        camera.position.z,
+      );
+      wire.alpha = clamp(4.1 / Math.max(1, distance), 0.075, 0.72);
+      if (!active && !(lattice.awake && s === lattice.side)) return;
+      active = lattice.awake > 0 && s === lattice.side;
+      let k = 0;
+      for (let i = 0; i < lattice.edges.length; i += 3)
+        for (let j = 0; j < 2; j++) {
+          const a = lattice.edges[i + j];
+          for (let axis = 0; axis < 3; axis++)
+            coords[k++] = lattice.points[a + axis];
+        }
+      wire.updateVerticesData(VertexBuffer.PositionKind, coords);
+    };
   });
-  net.diffuseTexture!.hasAlpha = true;
-  net.useAlphaFromDiffuseTexture = true;
-  net.backFaceCulling = false;
-  const nets: Mesh[] = [],
-    flags: Mesh[] = [];
   for (const s of [-1, 1]) {
     for (const j of [-1, 1]) {
-      box(52.5 * s, 1.25, 3.72 * j, 0.12, 2.5, 0.12, white);
+      frames.push(box(52.5 * s, 1.25, 3.72 * j, 0.12, 2.5, 0.12, white));
       box(52.5 * s, 0.8, 34 * j, 0.04, 1.6, 0.04, white);
       flags.push(box(52.7 * s, 1.45, 34 * j, 0.45, 0.29, 0.024, "#ff602a"));
       box(57 * s, 11, 36 * j, 0.4, 22, 0.4, dark);
@@ -228,10 +355,11 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
         box(57 * s, 22 + k * 0.7, 36 * j, 5, 0.55, 0.4, white).material!.name =
           "light";
     }
-    box(s * 52.5, 2.5, 0, 0.12, 0.12, 7.56, white);
-    nets.push(box(s * 54.5, 1.24, 0, 0.02, 2.48, 7.44, net));
-    box(s * 53.5, 2.49, 0, 2, 0.02, 7.44, net);
-    for (const j of [-1, 1]) box(s * 53.5, 1.24, j * 3.72, 2, 2.48, 0.02, net);
+    frames.push(box(s * 52.5, 2.5, 0, 0.12, 0.12, 7.56, white));
+    for (const j of [-1, 1]) {
+      box(54.5 * s, 1.25, 3.72 * j, 0.035, 2.5, 0.035, white);
+      box(53.5 * s, 2.5, 3.72 * j, 2, 0.035, 0.035, white);
+    }
     for (let i = -3; i <= 3; i++)
       box(i * 16, 0.62, 37 * s, 15.96, 1.15, 0.14, boards);
     for (let i = -2; i <= 2; i++)
@@ -240,6 +368,25 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
     for (let i = 0; i < 15; i++) {
       box(0, i * 0.65, (41 + i) * s, 119, 1.1, 1.3, i % 5 ? dark : "#374560");
       box((60 + i) * s, i * 0.65, 0, 1.3, 1.1, 107, i % 5 ? dark : "#374560");
+    }
+    for (let k = -8; k <= 8; k++) {
+      box(8 * k, 11.6, 50 * s, 0.18, 2.72, 0.27, "#bbc4d6");
+      box(8 * k, 12.2, 49 * s, 0.16, 0.24, 12, "#91a1b3");
+      box(k * 8, 11.8, 44 * s, 6, 0.33, 0.24, white);
+      for (let j = 0; j < 4; j++)
+        box(
+          k * 8 + j * 2 - 3,
+          11.8,
+          44 * s,
+          0.09,
+          1.62,
+          0.1,
+          "#7c8ea4",
+        ).rotation.z = j % 2 ? 0.82 : -0.82;
+    }
+    for (let j = 0; j < 3; j++) {
+      box(0, 3.4 + j * 3.22, 45 * s + j * 5 * s, 119, 0.13, 0.2, "#bdc9d3");
+      box((64 + j * 5) * s, 3.4 + j * 3.22, 0, 0.17, 0.13, 100, "#92a1bd");
     }
     box(0, 12.9, 52 * s, 149, 0.46, 16, dark);
     box(67 * s, 12.9, 0, 14, 0.46, 90, dark);
@@ -252,7 +399,7 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       !(a instanceof Mesh) ||
       a.name !== "box" ||
       flags.includes(a) ||
-      nets.includes(a) ||
+      frames.includes(a) ||
       !a.material
     )
       continue;
@@ -275,10 +422,10 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   ground.freezeWorldMatrix();
   function batch(mesh: Mesh, positions: number[][]) {
     const matrices = new Float32Array(positions.length * 16);
-    positions.forEach(([x, y, z, w, h, d], i) =>
+    positions.forEach(([x, y, z, w, h, d, angle = 0], i) =>
       Matrix.Compose(
         new V(w, h, d),
-        Quaternion.Identity(),
+        Quaternion.RotationYawPitchRoll(angle, 0, 0),
         new V(x, y, z),
       ).copyToArray(matrices, i * 16),
     );
@@ -316,19 +463,43 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       { size: 1, sideOrientation: Mesh.DOUBLESIDE },
       scene,
     );
-    a.material = mat(color);
+    const person = texture(96, 128, (g) => spectator(g, color));
+    person.diffuseTexture!.hasAlpha = true;
+    person.transparencyMode = 1;
+    person.alphaCutOff = 0.48;
+    person.backFaceCulling = false;
+    person.emissiveColor = new C(0.085, 0.075, 0.075);
+    a.material = person;
     fans.push(a);
-    const positions = [];
-    for (let i = 0; i < (c.quality ? 2200 : 500); i++) {
-      const j = ~~(Math.random() * 15),
-        s = i % 2 ? 1 : -1,
-        y = 1.02 + j * 0.65 + Math.random() * 0.24;
-      positions.push(
-        i % 4 < 2
-          ? [Math.random() * 118 - 59, y, s * (41 + j), 0.53, 0.91, 0.48]
-          : [s * (60 + j), y, Math.random() * 100 - 50, 0.48, 0.91, 0.53],
-      );
-    }
+    const positions: number[][] = [];
+    for (const s of [-1, 1])
+      for (let j = 0; j < 15; j += c.quality ? 1 : 2) {
+        const y = 0.97 + j * 0.65;
+        for (let seat = 0; seat < 152; seat++) {
+          if (seat % 18 === 0) continue;
+          const id = (seat * 23 + j * 17 + seat * j * 19 + s + 3) % 101;
+          if (id % 5 !== fans.length - 1) continue;
+          positions.push([
+            seat * 0.78 - 59,
+            y + id * 0.001,
+            s * (41 + j),
+            0.77,
+            0.91,
+            0.5,
+            s > 0 ? 0 : Math.PI,
+          ]);
+          if (seat < 126)
+            positions.push([
+              s * (60 + j),
+              y + id * 0.001,
+              seat * 0.78 - 49,
+              0.77,
+              0.91,
+              0.5,
+              (s * Math.PI) / 2,
+            ]);
+        }
+      }
     batch(a, positions);
   }
   const animateTurf = turf(scene, m);
@@ -341,247 +512,13 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   });
   shadowMat.diffuseTexture!.hasAlpha = true;
   shadowMat.useAlphaFromDiffuseTexture = true;
-  const sources = new Map<string, Mesh>();
-  function part(
-    parent: TransformNode,
-    col: string,
-    x: number,
-    y: number,
-    z: number,
-    w: number,
-    h: number,
-    d: number,
-  ) {
-    let src = sources.get(col);
-    if (!src) {
-      src = B.CreateSphere(
-        "body",
-        { segments: c.quality === 2 ? 5 : 3 },
-        scene,
-      );
-      src.material = mat(col);
-      shadows?.addShadowCaster(src);
-      src.isVisible = false;
-      sources.set(col, src);
-    }
-    const a = src.createInstance("joint");
-    a.parent = parent;
-    a.position.set(x, y, z);
-    a.scaling.set(w, h, d);
-    return a;
-  }
-  function joint(parent: TransformNode, x: number, y: number, z: number) {
-    const a = new TransformNode("bone", scene);
-    a.position.set(x, y, z);
-    a.parent = parent;
-    return a;
-  }
-  // Cross sections traced from hem through ribs, shoulders and neckline.
-  const jerseys = new Map<string, Mesh>();
-  function jersey(body: TransformNode, color: string) {
-    let source = jerseys.get(color);
-    if (!source) {
-      source = new Mesh("jersey", scene);
-      const data = new VertexData(),
-        positions: number[] = [],
-        indices: number[] = [],
-        normals: number[] = [];
-      const rings = [
-        [0.015, 0.202, 0.139],
-        [0.086, 0.214, 0.155],
-        [0.17, 0.191, 0.134],
-        [0.32, 0.214, 0.151],
-        [0.46, 0.245, 0.161],
-        [0.55, 0.254, 0.139],
-        [0.61, 0.178, 0.108],
-        [0.64, 0.09, 0.085],
-      ];
-      rings.forEach(([y, rx, rz], r) => {
-        for (let i = 0; i < 16; i++) {
-          const a = (i * Math.PI) / 8;
-          positions.push(Math.cos(a) * rx, y, Math.sin(a) * rz);
-          if (r) {
-            const k = (r - 1) * 16 + i,
-              j = (r - 1) * 16 + ((i + 1) % 16);
-            indices.push(k, j, k + 16, j, j + 16, k + 16);
-          }
-        }
-      });
-      VertexData.ComputeNormals(positions, indices, normals);
-      data.positions = positions;
-      data.indices = indices;
-      data.normals = normals;
-      data.applyToMesh(source);
-      source.material = mat(color);
-      source.isVisible = false;
-      shadows?.addShadowCaster(source);
-      jerseys.set(color, source);
-    }
-    const a = source.createInstance("kit");
-    a.parent = body;
-  }
-  const numbers: DynamicTexture[] = [];
-  function human(i: number) {
-    const p = m.players[i],
-      team = teams[p?.t ? c.away : c.home],
-      shirt = !p ? "#ffe51c" : !p.j ? (p.t ? "#45ef53" : "#ff8c13") : team[2],
-      shorts = p ? team[3] : dark;
-    const skin = ["#af6946", "#efb281", "#703b29", "#db9264", "#512f26"][i % 5],
-      hair = i % 4 ? "#251c1c" : "#744125";
-    const root = new TransformNode("human", scene),
-      body = joint(root, 0, 0.91, 0);
-    const shade = B.CreateGround("shade", { width: 1.48, height: 0.9 }, scene);
-    shade.material = shadowMat;
-    shade.parent = root;
-    shade.position.set(0.17, 0.016, -0.13);
-    const stature = 0.968 + ((i * 7) % 10) * 0.008;
-    root.scaling.set(0.94 + ((i * 11) % 9) * 0.015, stature, 1);
-    jersey(body, shirt);
-    part(body, shorts, 0, 0.02, 0, 0.435, 0.24, 0.32);
-    part(body, skin, 0, 0.664, 0, 0.158, 0.218, 0.15);
-    part(body, shorts, 0, 0.631, 0, 0.235, 0.046, 0.21);
-    const head = joint(body, 0, 0.815, 0.026);
-    part(head, skin, 0, 0, 0, 0.238, 0.295, 0.255);
-    part(head, skin, 0, -0.064, 0.034, 0.19, 0.162, 0.196);
-    part(head, hair, 0, 0.084, -0.012, 0.251, 0.143 + (i % 3) * 0.024, 0.267);
-    part(head, hair, 0, 0.009, -0.074, 0.228, 0.2, 0.145);
-    const detail = joint(head, 0, 0, 0);
-    const eyes = joint(detail, 0, 0.008, 0);
-    if (c.quality) {
-      part(detail, skin, 0, -0.014, 0.127, 0.036, 0.053, 0.045);
-      part(detail, "#633132", 0, -0.067, 0.122, 0.067, 0.01, 0.009);
-      for (const s of [-1, 1]) {
-        part(eyes, "#231913", s * 0.047, 0, 0.117, 0.026, 0.015, 0.012);
-        part(detail, hair, s * 0.046, 0.034, 0.116, 0.057, 0.012, 0.012);
-        part(detail, skin, s * 0.119, -0.012, -0.007, 0.031, 0.06, 0.04);
-        if (i % 3 === 0)
-          part(detail, hair, 0.052 * s, 0.158, -0.01, 0.126, 0.079, 0.19);
-        part(body, shorts, s * 0.131, 0.575, 0, 0.224, 0.035, 0.17);
-      }
-      part(body, shorts, 0.1, 0.471, 0.147, 0.061, 0.077, 0.014);
-      part(body, white, -0.107, 0.462, 0.146, 0.064, 0.025, 0.014);
-    }
-    if (p) {
-      const number = texture(64, 64, (g) => {
-        g.fillStyle = p.j && shirt !== "#f3f6ff" ? "white" : "#0d2136";
-        g.textAlign = "center";
-        g.font = "bold 52px sans-serif";
-        g.fillText(String(p.card.id + 1), 32, 52);
-      });
-      numbers[i] = number.diffuseTexture as DynamicTexture;
-      number.diffuseTexture!.hasAlpha = true;
-      number.useAlphaFromDiffuseTexture = true;
-      const a = B.CreatePlane("number", { size: 0.28 }, scene);
-      a.material = number;
-      a.parent = body;
-      a.position.set(0, 0.39, -0.164);
-    }
-    const limbs = [-1, 1].map((s) => {
-      const leg = joint(body, s * 0.115, 0, 0),
-        shin = joint(leg, 0, -0.418, 0);
-      part(leg, skin, 0, -0.28, 0, 0.174, 0.39, 0.182);
-      part(leg, shorts, 0, -0.125, 0, 0.223, 0.39, 0.24);
-      part(shin, skin, 0, -0.07, 0, 0.14, 0.25, 0.15);
-      part(shin, shirt, 0, -0.231, 0, 0.131, 0.366, 0.14);
-      part(shin, i % 2 ? lime : dark, 0, -0.427, 0.064, 0.153, 0.137, 0.318);
-      const footColor = i % 2 ? lime : dark;
-      part(shin, shorts, 0, -0.132, 0, 0.135, 0.041, 0.143);
-      part(shin, footColor, 0, -0.414, 0.106, 0.153, 0.115, 0.247);
-      if (c.quality) {
-        part(shin, white, 0, -0.478, 0.068, 0.153, 0.034, 0.289);
-        part(shin, white, 0, -0.384, 0.117, 0.098, 0.025, 0.08);
-      }
-      const arm = joint(body, s * 0.229, 0.548, 0),
-        fore = joint(arm, 0, -0.28, 0);
-      part(arm, shirt, 0, -0.059, 0, 0.18, 0.28, 0.216);
-      part(arm, skin, 0, -0.214, 0, 0.116, 0.25, 0.13);
-      part(fore, skin, 0, -0.152, 0, 0.109, 0.39, 0.112);
-      part(arm, shorts, 0, -0.157, 0, 0.153, 0.036, 0.166);
-      part(fore, skin, 0, -0.348, 0.012, 0.097, 0.151, 0.103);
-      fore.rotation.x = -0.65;
-      return { leg, shin, arm, fore, s };
-    });
-    let stride = i * 0.53,
-      run = 0,
-      lastYaw = 0,
-      lean = 0;
-    return (x: number, z: number, yaw: number, time: number, dt: number) => {
-      if (p?.out) {
-        root.setEnabled(false);
-        return;
-      }
-      const distance = V.DistanceSquared(camera.position, root.position);
-      detail.setEnabled(distance < 160);
-      if (distance > 2800 && i % 2 !== Math.floor(time * 30) % 2 && dt < 0.05)
-        return;
-      root.position.set(x, 0, z);
-      root.rotation.y = yaw;
-      const speed = p ? Math.hypot(p.u, p.w) : 2;
-      run += (Math.min(1, speed / 6) - run) * (1 - Math.exp(-dt * 12));
-      const scale = run;
-      stride += dt * speed * (3.75 - 2.04 * scale);
-      const turn = Math.atan2(Math.sin(yaw - lastYaw), Math.cos(yaw - lastYaw));
-      lastYaw = yaw;
-      lean +=
-        (clamp(turn / Math.max(0.01, dt), -4, 4) * scale * 0.052 - lean) *
-        (1 - Math.exp(-dt * 8));
-      const toBall = Math.atan2(m.b.x - x, m.b.z - z) - yaw;
-      const gaze = clamp(
-        Math.atan2(Math.sin(toBall), Math.cos(toBall)),
-        -0.64,
-        0.64,
-      );
-      head.rotation.y += (gaze - head.rotation.y) * (1 - Math.exp(-dt * 5));
-      eyes.scaling.y = (time + i * 0.67) % 3.7 < 0.105 ? 0.08 : 1;
-      head.rotation.x = 0.06 - 0.13 * scale - Math.min(0.38, m.b.y * 0.044);
-      body.rotation.y = Math.sin(stride) * 0.086 * scale;
-      const slide = p?.slide > 0,
-        goal = m.phase === "goal" && p?.t === m.side;
-      body.position.y = slide
-        ? 0.31
-        : 0.915 +
-          Math.abs(Math.sin(stride)) * 0.052 * scale +
-          (p?.jump > 0 ? 0.44 * Math.sin(p.jump * Math.PI * 2) : 0);
-      body.rotation.z =
-        p?.dive > 0
-          ? Math.sign(p.w) * 1.14
-          : Math.sin(stride) * 0.038 * scale + lean;
-      body.rotation.x = slide
-        ? -1
-        : 0.18 * scale + 0.016 * Math.sin(time * 3 + i);
-      for (const { leg, shin, arm, fore, s } of limbs) {
-        const phase = stride + (s < 0 ? Math.PI : 0);
-        const step = Math.sin(phase) * scale;
-        const swing = Math.max(0, -Math.cos(phase));
-        const kick = p?.kick > 0 && s === (p.card.foot === "Л" ? -1 : 1);
-        // Keep the supporting ankle on the grass using a two-link knee solve.
-        const reach = 0.45 * step;
-        const height = clamp(
-          body.position.y - 0.076 - 0.24 * scale * swing * swing,
-          0.5,
-          0.845,
-        );
-        const knee = Math.acos(
-          clamp(
-            (reach * reach + height * height - 0.418 ** 2 - 0.427 ** 2) /
-              (2 * 0.418 * 0.427),
-          ),
-        );
-        leg.rotation.x = slide
-          ? -1.5
-          : kick
-            ? -Math.sin((Math.PI * p.kick) / 0.42) * 1.31
-            : Math.atan2(reach, height) - knee * 0.5 - body.rotation.x;
-        shin.rotation.x = slide ? 0.1 : kick ? 0.48 : knee;
-        arm.rotation.z =
-          s *
-          (goal || p?.dive > 0 ? 2.18 : 0.16 + 0.113 * scale + Math.abs(lean));
-        arm.rotation.x = -step * 0.92 + 0.12 * scale;
-        fore.rotation.x = -0.22 - scale * 0.98;
-      }
-    };
-  }
-  const players = Array.from({ length: 26 }, (_, i) => human(i));
+  const { update: players, number } = athletes(
+    scene,
+    camera,
+    m,
+    shadows,
+    shadowMat,
+  );
   const marker = B.CreateCylinder(
     "pointer",
     { height: 0.4, diameterTop: 0.46, diameterBottom: 0, tessellation: 4 },
@@ -624,20 +561,16 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
   const target = new V();
   return {
     scene,
-    number(i: number, n: number) {
-      const tex = numbers[i],
-        g = tex.getContext();
-      g.clearRect(0, 0, 64, 64);
-      g.fillText(String(n), 32, 52);
-      tex.update();
-    },
+    number,
     render(dt: number) {
+      if (inFlight >= 2) return;
       time += dt;
       const b = m.b,
         p = m.players[m.active[me]],
         d = m.dir(me);
       const x = clamp(b.x, -50, 50),
         z = b.z;
+      const tStart = performance.now();
       players.forEach((fn, i) => {
         const q = m.players[i];
         if (q) fn(q.x, q.z, q.face, time, dt);
@@ -656,6 +589,7 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
             dt,
           );
       });
+      const animationMs = performance.now() - tStart;
       if (rain)
         rain.position.set(
           camera.position.x,
@@ -668,15 +602,12 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
           (a.position.y =
             Math.sin(time * 7 + i) * (m.phase === "goal" ? 0.44 : 0.043)),
       );
-      nets.forEach(
-        (a, i) =>
-          (a.position.x =
-            (i ? 1 : -1) *
-            (54.5 +
-              (m.phase === "goal"
-                ? (0.27 * Math.sin(time * 24) * m.delay) / 3
-                : 0))),
-      );
+      for (const draw of wires) draw(time);
+      for (const a of frames)
+        a.rotation.z =
+          Math.sign(a.position.x) === lattice.side
+            ? Math.sin(time * 83) * lattice.vibration
+            : 0;
       animateTurf(time, dt, x, z);
       if (shadows) sun.position.set(x - 18, 40, z + 16);
       ball.position.set(b.x, b.y, b.z);
@@ -686,14 +617,17 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       shadow.position.set(b.x, 0.021, b.z);
       tracker.position.set(b.x, 0.025, b.z);
       tracker.isVisible = c.cam !== 7;
-      const squash = b.y < 0.145 ? Math.min(0.12, Math.abs(b.v) * 0.017) : 0;
+      const squash = Math.max(
+        b.squash || 0,
+        b.y < 0.145 ? Math.min(0.12, Math.abs(b.v) * 0.017) : 0,
+      );
       const size = [7, 8, 4].includes(c.cam) ? 1 : 1.22;
       ball.scaling.set(size * (1 + squash), size * (1 - squash), size);
       marker.scaling.setAll(c.cam === 7 ? 0.54 : 1);
       marker.position.set(p.x, 2.38 + 0.06 * Math.sin(time * 5), p.z);
       ring.position.set(p.x, 0.037, p.z);
       const [h, r, behind] = [
-        [11, 16, 0],
+        [14, 20.5, 0],
         [10, 16, 0],
         [17, 21, 0],
         [23, 24, 0],
@@ -703,10 +637,12 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
         [4.7, 9.1, 1],
         [6, 13, -1],
       ][c.cam];
-      const k = first ? 1 : 1 - Math.exp(-dt * 5),
+      const k = first ? 1 : 1 - Math.exp(-dt * 4.4),
         zoom = 100 / c.zoom;
       const focus = new V(
-        x + clamp(b.u * 0.18, -3, 3),
+        x +
+          clamp(b.u * 0.23, -3, 3) +
+          (behind ? 0 : d * (m.side === me ? 0.82 : -0.82)),
         0.65,
         z + clamp(b.w * 0.16, -2, 2),
       );
@@ -722,8 +658,9 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       V.LerpToRef(target, focus, k, target);
       const pos = new V(
         target.x + (behind ? -behind * d * r * zoom : -x * 0.09),
-        h * zoom,
-        target.z + (behind ? -2.8 * d * zoom : -r * zoom),
+        h * zoom * (0.6 + c.height * 0.008),
+        target.z +
+          (behind ? -2.8 * d * zoom : -r * zoom * (1.36 - 0.0072 * c.angle)),
       );
       if (behind === -1) pos.set(d * 58, 6, 0);
       V.LerpToRef(
@@ -734,7 +671,35 @@ export function sceneFor(e: Engine | WebGPUEngine, m: Match, me: number) {
       );
       camera.setTarget(target);
       first = false;
-      scene.render();
+      const prior = e._drawCalls.current;
+      e.beginFrame();
+      try {
+        scene.render();
+      } finally {
+        e.endFrame();
+        if (e instanceof WebGPUEngine) {
+          if (probeFrames < 9) checkPresentation();
+          // Bound the queue on devices that submit frames faster than they can draw them.
+          inFlight++;
+          e._device.queue.onSubmittedWorkDone().then(
+            () => inFlight--,
+            () => inFlight--,
+          );
+        }
+      }
+      if (profile)
+        Object.assign(((window as any).strikeStats ??= {}), {
+          renderMs: performance.now() - tStart,
+          animationMs,
+          gpuMs: instrumentation.captureGPUFrameTime
+            ? instrumentation.gpuFrameTimeCounter?.current / 1e6
+            : null,
+          shaderMs: instrumentation.shaderCompilationTimeCounter.total,
+          draws: e._drawCalls.current - prior,
+          meshes: scene.getActiveMeshes().length,
+          triangles: scene.getActiveIndices() / 3,
+          resolution: e.getRenderWidth() + "×" + e.getRenderHeight(),
+        });
     },
   };
 }

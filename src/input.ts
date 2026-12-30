@@ -18,11 +18,13 @@ let touch = -1,
   enabled = false;
 function press(i: number, x = 0, z = 0) {
   if (!enabled || down.has(i)) return;
+  buttons[i].classList.add("pressed");
   down.set(i, { x, z, t: performance.now() });
 }
 function release(i: number, x = 0, z = 0) {
   const start = down.get(i);
   down.delete(i);
+  buttons[i].classList.remove("pressed");
   if (!start || !enabled) return;
   const k = match.controls[team],
     a = x - start.x,
@@ -53,7 +55,10 @@ buttons.forEach((button, i) => {
     press(i, e.clientX, e.clientY);
   };
   button.onpointerup = (e) => release(i, e.clientX, e.clientY);
-  button.onpointercancel = () => down.delete(i);
+  button.onpointercancel = () => {
+    down.delete(i);
+    button.classList.remove("pressed");
+  };
 });
 joystick.onpointerdown = (e) => {
   touch = e.pointerId;
@@ -95,12 +100,21 @@ export function bind(m: Match, t: number, on = true) {
   enabled = on;
   keys.clear();
   down.clear();
+  buttons.forEach((b) => b.classList.remove("pressed"));
+  touch = -1;
+  knob.style.transform = "";
   x = z = 0;
   Object.assign(m.controls[t], input());
   $("#hud").style.setProperty(
     "--size",
-    "min(" + m.c.hud * 0.102 + "vw," + m.c.hud * 0.165 + "vh)",
+    "clamp(44px,min(" +
+      m.c.hud * 0.09 +
+      "vw," +
+      m.c.hud * 0.144 +
+      "vh), min(9.7vw,18vh))",
   );
+  $("#hud").style.setProperty("--inset", 2 + m.c.offset * 0.075 + "vw");
+  $("#hud").style.setProperty("--lift", 4 + m.c.raise * 0.125 + "vh");
   $("#hud").style.setProperty("--opacity", String(m.c.opacity / 100));
 }
 const padState = [false, false, false, false];

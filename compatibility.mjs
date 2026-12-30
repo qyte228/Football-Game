@@ -67,12 +67,18 @@ try {
       );
       await t.screenshot({ path: "/tmp/" + fault + ".jpg" });
       if (fault === "gpu") {
-        await t.evaluate(() =>
-          document
-            .querySelector("#world")
-            .dispatchEvent(new Event("webglcontextlost", { cancelable: true })),
+        await t.evaluate(() => {
+          const canvas = document.querySelector("#world");
+          canvas.dataset.lost = "true";
+          canvas
+            .getContext("webgl2")
+            .getExtension("WEBGL_lose_context")
+            .loseContext();
+        });
+        await t.waitForSelector(
+          '#world[data-backend="webgl"]:not([data-lost])',
+          { timeout: 90000 },
         );
-        await t.waitForSelector('#world[data-backend="canvas"]');
         assert.ok(await t.innerText("#score"));
         console.log("Context loss recovered");
       }

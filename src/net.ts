@@ -26,6 +26,8 @@ const values = [
   "face",
   "energy",
   "kick",
+  "windup",
+  "foot",
   "slide",
   "dive",
   "jump",

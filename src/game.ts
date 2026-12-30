@@ -1,4 +1,15 @@
-import { ball, flight, clamp, dist, H, R, type Point } from "./physics.ts";
+import { GoalNet } from "./goal";
+import {
+  ball,
+  flight,
+  clamp,
+  dist,
+  H,
+  R,
+  M,
+  impact,
+  type Point,
+} from "./physics.ts";
 import { card, shape, type Config } from "./teams.ts";
 export const input = () => ({
   x: 0,
@@ -40,6 +51,11 @@ function squad(c: Config, t: number) {
     cool: 0,
     slide: 0,
     kick: 0,
+    foot: 1,
+    windup: 0,
+    cue: "",
+    control: input(),
+    restartCue: "",
     dive: 0,
     jump: 0,
     yellow: 0,
@@ -52,6 +68,7 @@ export class Match {
   used: number[] = [];
   buffer = [0, 0];
   b = ball();
+  net = new GoalNet();
   controls = [input(), input()];
   active = [9, 20];
   humans = [true, false];
@@ -123,7 +140,11 @@ export class Match {
   kickoff(t: number) {
     for (const p of this.players) {
       const d = this.dir(p.t);
-      this.place(p, p.base > 0 ? -2 - (p.j % 3) * 1.9 : p.base * d, p.lane * d);
+      this.place(
+        p,
+        (p.base > 0 ? -2 - (p.j % 3) * 1.9 : p.base) * d,
+        p.lane * d,
+      );
     }
     this.set(
       this.training ? "Тренировка" : "Начальный удар",
@@ -135,6 +156,10 @@ export class Match {
   set(kind: string, t: number, x: number, z: number) {
     this.controls.forEach((k) => (k.action = ""));
     this.buffer = [0, 0];
+    for (const p of this.players) {
+      p.windup = p.kick = 0;
+      p.cue = "";
+    }
     this.restart = kind;
     this.side = t;
     this.b = ball(x, z);
@@ -189,24 +214,15 @@ export class Match {
   }
   step() {
     const b = this.b;
+    if (this.phase !== "goal" && this.net.awake) this.net.step();
     this.notice -= H;
     this.tick++;
+    if (b.squash > 0) b.squash = Math.max(0, b.squash - H * 2.5);
     if (this.phase === "goal" || this.phase === "miss") {
       this.delay -= H;
       if (this.phase === "goal") {
         flight(b, this.wet, 0, H);
-        if (Math.abs(b.x) > 54.34) {
-          b.x = Math.sign(b.x) * 54.34;
-          b.u *= -0.17;
-        }
-        if (Math.abs(b.z) > 3.53) {
-          b.z = Math.sign(b.z) * 3.53;
-          b.w *= -0.2;
-        }
-        if (b.y > 2.32) {
-          b.y = 2.32;
-          b.v = -Math.abs(b.v) * 0.21;
-        }
+        this.net.step(b);
       }
       if (this.delay <= 0) {
         if (this.series) this.nextPen();
@@ -241,7 +257,7 @@ export class Match {
       ) {
         const kind = this.restart;
         this.restart = "";
-        this.strike(
+        this.prepare(
           a,
           k.action ||
             (this.humans[a.t]
@@ -286,6 +302,15 @@ export class Match {
       p.slide -= H;
       p.dive -= H;
       p.jump -= H;
+      if (p.windup > 0) {
+        p.windup -= H;
+        if (p.windup <= 0) {
+          if (dist(p, b) < (p.j ? 0.97 : 1.43) && b.y < 2.24)
+            this.strike(p, p.cue, p.restartCue, p.control);
+          else p.cool = 0;
+          p.cue = "";
+        }
+      }
       let x = human ? k.x : p.dx - p.x,
         z = human ? k.z : p.dz - p.z;
       if (human && k.run && this.side !== p.t && Math.hypot(x, z) < 0.1) {
@@ -354,14 +379,14 @@ export class Match {
             k.action = "";
             return;
           }
-        } else if (d < 1.62 && b.y < 2.3 && p.cool <= 0.11) {
+        } else if (p.windup <= 0 && d < 0.94 && b.y < 2.3 && p.cool <= 0.11) {
           if (this.off.includes(p.i)) {
             this.stats[p.t].off++;
             this.set("Офсайд", 1 - p.t, p.x, p.z);
             k.action = "";
             return;
           }
-          this.strike(p, k.action);
+          this.prepare(p, k.action);
           k.action = "";
           this.buffer[p.t] = 0;
           continue;
@@ -391,6 +416,21 @@ export class Match {
           this.set("Офсайд", 1 - p.t, p.x, p.z);
           return;
         }
+        const incoming = Math.hypot(b.u - p.u, b.w - p.w);
+        if (
+          !keeper &&
+          incoming > 16 &&
+          this.players[this.last].t !== p.t &&
+          this.shot >= 0
+        ) {
+          if (d > 0.44) continue;
+          impact(b, b.x - p.x, 0, b.z - p.z, 0.4);
+          p.cool = 0.21;
+          this.last = p.i;
+          this.off = [];
+          this.sound("bounce");
+          continue;
+        }
         if (this.pass !== -1) {
           if (this.players[this.pass].t === p.t && p.i !== this.pass)
             this.stats[p.t].ok++;
@@ -411,12 +451,21 @@ export class Match {
           this.say("Сейв");
           return;
         }
+        if (incoming > 7 && this.last !== p.i) {
+          const cushion = clamp(0.34 - p.card.tech * 0.0027, 0.075, 0.24);
+          b.u = p.u + (b.u - p.u) * cushion;
+          b.w = p.w + (b.w - p.w) * cushion;
+          b.v *= 0.13;
+          b.sx = b.w / R;
+          b.sz = -b.u / R;
+          p.kick = 0.115;
+        }
         if (keeper) {
           this.strike(p, "pass");
         } else if (!this.humans[p.t]) {
           const goal = 52 * this.dir(p.t) - p.x;
           const enemy = this.nearest(1 - p.t, p);
-          this.strike(
+          this.prepare(
             p,
             Math.hypot(goal, p.z) < 11 + this.c.level * 1.2
               ? "shoot"
@@ -425,11 +474,13 @@ export class Match {
                 : "touch",
           );
         } else if (Math.hypot(k.x, k.z) > 0.12 || p.slide > 0)
-          this.strike(p, "touch");
+          this.prepare(p, "touch");
         else {
           if (this.last !== p.i || Math.hypot(b.u, b.w) > 2) {
             b.u *= 0.12;
             b.v = 0;
+            b.sx = 0;
+            b.sz = 0;
             b.w *= 0.12;
           }
           this.last = p.i;
@@ -456,6 +507,7 @@ export class Match {
     const n = Math.max(1, Math.ceil((Math.hypot(b.u, b.v, b.w) * H) / 0.08));
     for (let i = 0; i < n; i++) {
       const s = flight(b, this.wet, this.wind, H / n);
+      if (s === "post") this.net.frame(b);
       if (s) this.sound(s);
       if (Math.abs(b.x) > 52.5 + R || Math.abs(b.z) > 34 + R) {
         this.boundary();
@@ -581,12 +633,35 @@ export class Match {
       }
     }
   }
-  strike(p: Player, mode: string, kind = "") {
+  prepare(p: Player, mode: string, kind = "") {
+    const b = this.b,
+      k = this.controls[p.t];
+    const lateral =
+      (b.x - p.x) * Math.cos(p.face) - (b.z - p.z) * Math.sin(p.face);
+    p.foot =
+      Math.abs(lateral) > 0.12
+        ? lateral > 0
+          ? 0
+          : 1
+        : p.card.foot === "Л"
+          ? 0
+          : 1;
+    const time = mode === "touch" ? 0.032 : mode === "shoot" ? 0.145 : 0.088;
+    const incoming = Math.hypot(b.u - p.u, b.w - p.w);
+    p.windup = kind ? time : Math.min(time, 0.32 / Math.max(1, incoming));
+    p.cool = p.windup + 0.025;
+    p.cue = mode;
+    p.restartCue = kind;
+    p.control = { ...k };
+    if (b.y > 1.2) p.jump = 0.48;
+    if (this.series) this.think = this.tick;
+  }
+  strike(p: Player, mode: string, kind = "", control = this.controls[p.t]) {
     const b = this.b,
       t = p.t,
       d = this.dir(t),
       human = this.humans[t],
-      k = this.controls[t],
+      k = control,
       power = human ? k.power : 0.42 + Math.random() * 0.32,
       swipe = human ? k.swipe : "";
     let x = human ? k.x : d,
@@ -675,7 +750,7 @@ export class Match {
       this.shot = p.i;
     } else if (mode === "pass" || mode === "through" || kind === "Аут") {
       const through = mode === "through",
-        long = swipe === "up" || kind === "Угловой";
+        long = swipe === "up" || (kind === "Угловой" && mode !== "pass");
       const cost = (q: Player) => {
         const l = dist(q, p) || 1;
         return (
@@ -696,13 +771,39 @@ export class Match {
       }
       const l = q ? Math.hypot(x, z) : 18;
       z += (Math.random() - 0.5) * (100 - p.card.pass) * l * 0.0025;
-      speed = clamp(6 + l * 0.48 + power * 5, 9, 30);
-      lift = long ? Math.min(11, l * 0.36) : kind === "Аут" ? 5 : 0.55;
+      const exit = 4.8 + power * 4.2;
+      const drag = 0.0146,
+        roll = 1.65 - this.wet * 0.5;
+      speed = long
+        ? clamp(8 + l * 0.41 + power * 6, 12, 27)
+        : clamp(
+            Math.sqrt(
+              (exit * exit + roll / drag) *
+                Math.exp(2 * drag * Math.min(l, 46)) -
+                roll / drag,
+            ),
+            6,
+            24,
+          );
+      lift = long ? Math.min(11, l * 0.36) : kind === "Аут" ? 5 : 0;
       if (kind === "Аут") b.y = 2;
       this.pass = p.i;
       this.stats[t].passes++;
     } else {
-      speed = human ? Math.hypot(k.x, k.z) * 5 + (k.run ? 4.3 : 1) : 7.6;
+      const effort = human ? clamp(Math.hypot(k.x, k.z), 0, 1) : 1;
+      const pace = Math.hypot(p.u, p.w);
+      const sprint = human ? k.run : pace > 6;
+      const gap =
+        (sprint ? 1.66 : 0.62) +
+        (100 - p.card.tech) * 0.006 +
+        (1 - p.energy) * 0.25;
+      speed = clamp(
+        pace * 0.81 + gap * effort + 1.15,
+        1.4,
+        sprint ? 10.6 : 6.3,
+      );
+      x += b.u * 0.017;
+      z += b.w * 0.017;
       if (mode === "skill") {
         const turn = swipe === "left" || swipe === "up" ? -1 : 1;
         if (swipe === "down") {
@@ -722,10 +823,22 @@ export class Match {
         .map((q) => q.i);
     }
     const l = Math.hypot(x, z) || 1;
-    b.u = (x / l) * speed;
-    b.w = (z / l) * speed;
-    b.v = lift;
-    b.sy = spin;
+    // Resolve the boot impulse with a tangential contact offset on the ball.
+    const jx = M * ((x / l) * speed - b.u),
+      jz = M * ((z / l) * speed - b.w),
+      jy = M * (lift - b.v);
+    const inertia = (2 * M * R * R) / 3;
+    const force = Math.hypot(jx, jz);
+    const offset = clamp(
+      (spin * inertia) / Math.max(0.001, force),
+      -0.044,
+      0.044,
+    );
+    b.u += jx / M;
+    b.w += jz / M;
+    b.v += jy / M;
+    b.sy = (offset * force) / inertia;
+    b.squash = Math.min(0.16, force * 0.015);
     const roll =
       mode === "touch"
         ? -speed / R
@@ -739,11 +852,11 @@ export class Match {
                 : 8
           : lift > 2
             ? 22
-            : (-speed * 0.55) / R;
+            : -speed / R;
     b.sz = (roll * x) / l;
     b.sx = (-roll * z) / l;
     p.cool = mode === "touch" ? 0.32 - p.card.tech * 0.001 : 0.35;
-    p.kick = mode === "touch" ? 0.18 : 0.42;
+    p.kick = mode === "touch" ? 0.145 : mode === "shoot" ? 0.32 : 0.21;
     if (b.y > 1.2) p.jump = 0.5;
     if (mode !== "touch") this.sound("kick");
   }

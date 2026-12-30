@@ -24,6 +24,18 @@ let link: Link | undefined,
   playing = false,
   paused = false,
   recorded = false;
+const revision = "S11 · 3.0";
+const errors: string[] = [];
+function diagnose(phase: string, e: unknown) {
+  const msg =
+    phase + " — " + (e instanceof Error ? (e.stack ?? e.message) : String(e));
+  console.warn(msg);
+  errors.push(msg.slice(0, 800));
+  if (errors.length > 6) errors.shift();
+  try {
+    localStorage.strikeErrors = JSON.stringify(errors);
+  } catch {}
+}
 const save = () => (localStorage.strike = JSON.stringify(cfg));
 const paths = {
   arrow: "M4 12h16m-7-7 7 7-7 7",
@@ -61,7 +73,7 @@ function menu() {
   link?.close();
   link = undefined;
   me = 0;
-  ui.innerHTML = `<section class="home"><header><div class="brand"><i></i>STRIKE <em>11</em></div><nav>
+  ui.innerHTML = `<section class="home"><header><div class="brand"><i></i>STRIKE <em>11</em><small class="revision">3.0</small></div><nav>
  <button id="profile">${icon("user")} Профиль</button><button id="settings" aria-label="Настройки">${icon("settings")}</button><button id="full" aria-label="Во весь экран">${icon("full")}</button></nav></header>
  <div><div class="eyebrow">11 × 11 &nbsp; / &nbsp; против ИИ</div><h1>Быстрый<br>матч</h1>
  ${btn("play", "Играть " + icon("arrow"), "primary play")}</div>
@@ -254,6 +266,10 @@ function settings() {
     options([
       ["cam", "Камера", cameras],
       ["zoom", "Приближение"],
+      ["height", "Высота камеры"],
+      ["angle", "Наклон камеры"],
+      ["offset", "Отступ кнопок"],
+      ["raise", "Высота кнопок"],
       ["quality", "Детализация", ["Низкая", "Средняя", "Высокая"]],
       ["fps", "Лимит FPS", [30, 60, 90, 120, 144]],
       ["show", "Счётчик FPS"],
@@ -265,8 +281,22 @@ function settings() {
       ["assist", "Помощь при пасах и ударах"],
       ["vibration", "Вибрация"],
     ]) +
-      "<p>WASD или стрелки — движение. J / K / L — пас, разрез и удар. Shift — спринт. В защите — смена, подкат и отбор. Удерживайте для силы. Свайп по удару вверх — подсечка, вниз — точный, вправо — сильный, влево — финт. Свайп вверх по пасу — навес. Свайп по спринту — уход.</p>",
+      "<p>WASD или стрелки — движение. J / K / L — пас, разрез и удар. Shift — спринт. В защите — смена, подкат и отбор. Удерживайте для силы. Свайп по удару вверх — подсечка, вниз — точный, вправо — сильный, влево — финт. Свайп вверх по пасу — навес. Свайп по спринту — уход.</p>" +
+      btn("diag", "Отчёт о запуске"),
   );
+  on("#diag", () => {
+    panel(
+      "Диагностика",
+      '<textarea id="report" readonly rows="14" style="max-width:100%"></textarea>',
+      settings,
+    );
+    $<HTMLTextAreaElement>("#report").value = [
+      revision,
+      navigator.userAgent,
+      JSON.stringify((window as any).strikeStats ?? {}, null, 2),
+      ...JSON.parse(localStorage.strikeErrors || "[]"),
+    ].join("\n");
+  });
 }
 function squad(back: () => void) {
   let selected = -1;
@@ -581,7 +611,7 @@ function summary() {
     draw = m.phase === "draw";
   panel(
     titles[m.phase] || "Пауза",
-    "<h3>" +
+    '<h3 class="result">' +
       teams[m.c.home][0] +
       " " +
       m.score.map(Number).join(" : ") +
@@ -625,6 +655,7 @@ function summary() {
         : "") +
       btn("quit", "Главное меню"),
   );
+  $(".panel").classList.add("summary");
   if (document.getElementById("sub")) on("#sub", substitutions);
   on("#quit", menu);
   if (!end && !me)
@@ -676,36 +707,47 @@ function display(m: Match) {
 
   const c = m.c,
     total = Math.floor(m.clock) + [0, 0, 2700, 5400, 6300][m.half];
-  $("#score").innerHTML =
-    teams[c.home][1] +
-    "<strong>" +
-    m.score.map(Number).join(" : ") +
-    "</strong>" +
-    teams[c.away][1] +
-    "<span>" +
-    (m.series
-      ? "Пен. " + m.pens.map(Number).join(":")
-      : m.training
-        ? "Арена"
-        : Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0")) +
-    "</span>";
+  const score = $("#score");
+  const clock = m.series
+    ? "Пен. " + m.pens.map(Number).join(":")
+    : m.training
+      ? "Арена"
+      : Math.floor(total / 60) + ":" + String(total % 60).padStart(2, "0");
+  if (!score.childElementCount) {
+    score.innerHTML = "<b></b><strong></strong><b></b><span></span>";
+  }
+  const slots = score.children;
+  const values = [
+    teams[c.home][1],
+    m.score.map(Number).join("  –  "),
+    teams[c.away][1],
+    clock,
+  ];
+  values.forEach((v, i) => {
+    if (slots[i].textContent !== v) slots[i].textContent = v;
+  });
+  score.style.setProperty("--home", teams[c.home][2]);
+  score.style.setProperty("--away", teams[c.away][2]);
   $("#notice").textContent = m.restart
     ? m.restart + (m.side === me ? "  •  " + (m.dir(me) > 0 ? "→" : "←") : "")
     : m.notice > 0
       ? m.event
       : "";
   const p = m.players[m.active[me]];
-  $("#name").textContent =
-    p.card.id +
-    1 +
-    "  " +
-    p.card.name +
-    "   ·   " +
-    Math.ceil(p.energy * 100) +
-    "%";
+  const label = $("#name"),
+    title = p.card.id + 1 + "   " + p.card.name;
+  if (label.textContent !== title) label.textContent = title;
+  label.style.setProperty("--energy", Math.round(p.energy * 100) + "%");
+  label.style.setProperty("--tank", p.energy > 0.4 ? "#93ff67" : "#ffab44");
   map.clearRect(0, 0, 216, 140);
+  map.lineWidth = 1;
   map.strokeStyle = "#ffffff75";
   map.strokeRect(108, 0, 1, 140);
+  map.strokeRect(0, 30, 32, 80);
+  map.strokeRect(184, 30, 32, 80);
+  map.strokeRect(0, 51, 12, 38);
+  map.strokeRect(204, 51, 12, 38);
+
   map.beginPath();
   map.arc(108, 70, 18, 0, 7);
   map.stroke();
@@ -715,6 +757,9 @@ function display(m: Match) {
       map.beginPath();
       map.arc(108 + a.x * 2, 70 - a.z * 2, a === p ? 6 : 4, 0, 7);
       map.fill();
+      map.strokeStyle = a === p ? "white" : "#06182d";
+      map.lineWidth = 1.4;
+      map.stroke();
     }
   map.fillStyle = "white";
   map.fillRect(104 + m.b.x * 2, 66 - m.b.z * 2, 8, 8);
@@ -728,7 +773,11 @@ function disposeGraphics() {
   }
   view = undefined;
   try {
+    const gl =
+      canvas.dataset.backend === "webgl" ? canvas.getContext("webgl2") : null;
     renderer?.dispose();
+    if (gl && !gl.isContextLost())
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
   } catch (e) {
     console.warn(e);
   }
@@ -739,6 +788,9 @@ function freshCanvas() {
   canvas.replaceWith(next);
   canvas = next;
   canvas.removeAttribute("style");
+  delete canvas.dataset.backend;
+  delete canvas.dataset.lost;
+  delete canvas.dataset.gpuError;
   return canvas;
 }
 const mobile = /Android|iPhone|iPad/i.test(navigator.userAgent);
@@ -751,12 +803,13 @@ function timeout<T>(task: Promise<T>, ms: number) {
     }),
   ]).finally(() => clearTimeout(id));
 }
-async function graphics(scaling: number) {
+async function graphics(scaling: number, restore = false) {
   const query = new URLSearchParams(location.search);
   if (!query.has("lite")) {
     try {
       const v = await timeout(import("./view"), 15000);
       const gpu =
+        !restore &&
         !!navigator.gpu &&
         (!mobile || query.has("webgpu")) &&
         !query.has("webgl");
@@ -771,19 +824,19 @@ async function graphics(scaling: number) {
             () => {},
           );
           renderer = await timeout(pending, 8000);
+          target.dataset.backend = useGPU ? "webgpu" : "webgl";
           renderer.setHardwareScalingLevel(scaling);
           renderer.resize();
           const stage = v.sceneFor(renderer, match, me);
           stage.render(0);
-          target.dataset.backend = useGPU ? "webgpu" : "webgl";
           return stage;
         } catch (e) {
-          console.warn("Graphics fallback", e);
+          diagnose(useGPU ? "WebGPU" : "WebGL", e);
           disposeGraphics();
         }
       }
     } catch (e) {
-      console.warn("Engine load", e);
+      diagnose("Engine load", e);
     }
   }
   return lite();
@@ -792,6 +845,7 @@ function lite() {
   disposeGraphics();
   const stage = compatible(freshCanvas(), match, me);
   canvas.dataset.backend = "canvas";
+  $("#fps").textContent = "Резервный режим · Canvas";
   stage.render(0);
   return stage;
 }
@@ -812,30 +866,55 @@ async function start(training: boolean, c = cfg) {
   match.sound = sound;
   if (link) match.humans[1] = true;
   try {
+    $("#fps").textContent = "";
+    $("#score").replaceChildren();
     const minScale = Math.max(
       c.quality === 0 ? 1.25 : mobile && c.quality === 2 ? 0.72 : 1,
       innerWidth / 1600,
     );
     let scaling = minScale;
     let current = (view = await graphics(scaling));
-    let lost = false;
-    canvas.addEventListener(
-      "webglcontextlost",
-      (event) => {
-        event.preventDefault();
-        lost = true;
-      },
-      { once: true },
-    );
+    let lost = false,
+      recovering = false,
+      attempts = 0,
+      nextFrame = 0;
+    const watch = () =>
+      canvas.addEventListener(
+        "webglcontextlost",
+        (event) => {
+          event.preventDefault();
+          lost = true;
+        },
+        { once: true },
+      );
+    watch();
     const render = (dt: number) => {
       try {
-        if (lost) throw Error("Context lost");
+        if (lost || canvas.dataset.gpuError)
+          throw Error(canvas.dataset.gpuError || "Context lost");
         current.render(dt);
       } catch (e) {
         if (!renderer) throw e;
-        console.warn("Switching to Canvas", e);
+        diagnose("Render / context", e);
         lost = false;
-        current = view = lite();
+        if (attempts++ > 0) {
+          current = view = lite();
+          return;
+        }
+        recovering = true;
+        cancelAnimationFrame(nextFrame);
+        disposeGraphics();
+        graphics(scaling, true)
+          .then((stage) => {
+            current = view = stage;
+            watch();
+            recovering = false;
+            requestAnimationFrame(loop);
+          })
+          .catch((err) => {
+            diagnose("Recovery", err);
+            menu();
+          });
       }
     };
     resume();
@@ -843,11 +922,22 @@ async function start(training: boolean, c = cfg) {
       acc = 0,
       net = 0,
       sample = last,
+      nextDue = last,
+      warm = true,
       frames = 0;
     function loop(now: number) {
-      if (view !== current) return;
-      requestAnimationFrame(loop);
-      if (!paused && now - last < 1000 / c.fps - 1) return;
+      if (recovering || view !== current) return;
+      nextFrame = requestAnimationFrame(loop);
+      if (document.hidden) {
+        last = sample = now;
+        frames = 0;
+        return;
+      }
+      // Keep fractional frame credit on 90/120/144 Hz screens and after a late vsync.
+      if (now < nextDue - 1) return;
+      const frameTime = 1000 / c.fps;
+      nextDue =
+        now - nextDue >= frameTime ? now + frameTime : nextDue + frameTime;
       const dt = Math.min(0.18, (now - last) / 1000);
       last = now;
       if (paused) {
@@ -864,6 +954,7 @@ async function start(training: boolean, c = cfg) {
         replay.draw(match, dt, render);
         return;
       }
+      const physicsStart = performance.now();
       read(match, me);
       if (!me) {
         acc += dt;
@@ -873,19 +964,31 @@ async function start(training: boolean, c = cfg) {
           acc -= H;
         }
       }
+      if (c.show || location.search.includes("profile"))
+        Object.assign(((window as any).strikeStats ??= {}), {
+          revision,
+          backend: canvas.dataset.backend,
+          physicsMs: performance.now() - physicsStart,
+          heapMB: ((performance as any).memory?.usedJSHeapSize || 0) / 1048576,
+          limit: c.fps,
+        });
       if (now - net > 47 || match.controls[me].action) {
         if (link) link.send(me ? match.controls[1] : snapshot(match));
         if (me) match.controls[1].action = "";
         net = now;
         display(match);
       }
-      render(dt);
       frames++;
-      if (now - sample > 2500) {
+      if (!warm && now - sample > 2500 && frames > 4) {
         const fps = (frames * 1000) / (now - sample);
+        if ((window as any).strikeStats) (window as any).strikeStats.fps = fps;
         $("#fps").textContent = c.show
-          ? Math.round(fps) + " FPS · " + (renderer?.name || "Canvas")
-          : "";
+          ? (fps < 1 ? "<1" : Math.round(fps)) +
+            " FPS · " +
+            (renderer?.name || "Canvas")
+          : renderer
+            ? ""
+            : "Резервный режим · Canvas";
         const next =
           fps < Math.min(40, c.fps * 0.78)
             ? Math.min(Math.max(1.45, minScale), scaling + 0.12)
@@ -900,6 +1003,12 @@ async function start(training: boolean, c = cfg) {
         sample = now;
         frames = 0;
       }
+      render(dt);
+      if (warm) {
+        sample = performance.now();
+        frames = 0;
+        warm = false;
+      }
       if (!["play", "goal", "miss"].includes(match.phase)) {
         if (link && !me) link.send(snapshot(match));
         summary();
@@ -907,7 +1016,7 @@ async function start(training: boolean, c = cfg) {
     }
     requestAnimationFrame(loop);
   } catch (err) {
-    console.error(err);
+    diagnose("Start", err);
     stop();
     disposeGraphics();
     panel(
@@ -918,9 +1027,19 @@ async function start(training: boolean, c = cfg) {
     on("#retry", () => start(training, c));
   }
 }
+document.addEventListener("visibilitychange", () => {
+  if (!playing || paused) return;
+  bind(match, me, !document.hidden);
+  if (!document.hidden) renderer?.resize();
+});
 menu();
 if (/^#[0-9a-f]{8}$/.test(location.hash)) friends();
-if (import.meta.env.PROD && "serviceWorker" in navigator)
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  const controlled = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (controlled && !playing) location.reload();
+  });
   navigator.serviceWorker
     .register("./sw.js", { updateViaCache: "none" })
     .catch(console.warn);
+}

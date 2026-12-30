@@ -119,6 +119,9 @@ test("restart only on user input, lob and user shot", () => {
   assert.equal(m.b.x, 30);
   Object.assign(m.controls[0], { action: "shoot", power: 0.8, swipe: "up" });
   m.step();
+  assert.ok(m.players[m.taker].windup > 0);
+  assert.equal(m.b.v, 0);
+  for (let i = 0; i < 19; i++) m.step();
   assert.ok(m.b.v > 7);
   assert.equal(m.stats[0].shots, 1);
 });
@@ -142,4 +145,46 @@ test("resting ball stays at rest in wind", () => {
   const b = ball();
   for (let i = 0; i < 600; i++) flight(b, 0.1, 7, H);
   assert.ok(Math.hypot(b.x, b.z) < 0.001);
+});
+
+import { GoalNet } from "./src/goal.ts";
+test("net transfers energy locally, shares seams and damps with fixed posts", () => {
+  const net = new GoalNet(),
+    b = { ...ball(54.6, 1.3), y: 1.15, u: 28 };
+  net.step(b);
+  assert.ok(b.u < 0 && b.x + R <= 54.50001);
+  let peak = 0;
+  for (let n = 0; n < 12; n++) {
+    net.step();
+    for (let i = 0; i < net.points.length; i += 3) {
+      const offset = Math.abs(net.points[i] - net.rest[i]);
+      if (net.pins[i / 3]) assert.ok(offset < 0.00001);
+      if (net.rest[i + 2] < -2) assert.ok(offset < 0.035);
+      peak = Math.max(peak, offset);
+    }
+  }
+  assert.ok(peak > 0.08);
+  for (let i = 0; i < 320; i++) net.step();
+  assert.ok(net.points.every((x, i) => Math.abs(x - net.rest[i]) < 0.00001));
+});
+test("ground passes stay down and crosses go up", () => {
+  for (const high of [false, true]) {
+    const m = new Match(defaults);
+    m.controls[0].swipe = high ? "up" : "";
+    m.strike(m.players[m.taker], "pass");
+    const b = m.b,
+      initial = Math.hypot(b.u, b.w);
+    for (let i = 0; i < 50; i++) flight(b, 0, 0, H);
+    assert.ok(high ? b.y > 0.4 : b.y === R);
+    assert.ok(Math.hypot(b.u, b.w) < initial);
+  }
+});
+test("a missed windup cannot kick a distant ball", () => {
+  const m = new Match(defaults, true);
+  m.restart = "";
+  const p = m.players[9];
+  m.prepare(p, "shoot");
+  m.b = ball(0, 20);
+  for (let i = 0; i < 24; i++) m.step();
+  assert.equal(m.stats[0].shots, 0);
 });

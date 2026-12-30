@@ -11,6 +11,7 @@ export const ball = (x = 0, z = 0) => ({
   u: 0,
   v: 0,
   w: 0,
+  squash: 0,
   sx: 0,
   sy: 0,
   sz: 0,
